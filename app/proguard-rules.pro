@@ -1,0 +1,2 @@
+-keep class com.mahjongadvisor.app.engine.** { *; }
+-dontwarn kotlin.**
