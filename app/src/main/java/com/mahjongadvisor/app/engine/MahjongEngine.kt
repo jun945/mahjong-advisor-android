@@ -1084,9 +1084,14 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
             val fanAfter = best.maxFan
             val isDragonPong = p in 31..33 && (Tile.DRAGONS.any { it != p && it != config.wildTile && (it in myMelds || counts[it] >= 2) } || jokers >= 2)
 
+            // If we already have 3 copies of p, opponent discarding the 4th is a Ming-Kong (明杠),
+            // never "碰 p → 打 p"! Skip adding a redundant/silly self-discard pong plan.
+            val skipSelfDiscardPong = (counts[p] >= 3 && best.idx == p)
+
             var rec = false
             val reason: String
             when {
+                skipSelfDiscardPong -> { reason = "已有3张，直接明杠更优" }
                 protect13 -> { reason = "冲十三幺不碰" }
                 protect7p -> { reason = "保七对不碰" }
                 shAfter == 0 && ukAfter > 0 && shBefore > 0 -> {
