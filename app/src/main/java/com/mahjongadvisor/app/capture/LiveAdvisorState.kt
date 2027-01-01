@@ -22,6 +22,7 @@ data class PromptAlertUi(
 data class LiveAdvisorUiState(
     val running: Boolean = false,
     val voiceEnabled: Boolean = true,
+    val ttsStatus: String = "中文语音就绪",
     val status: String = "未启动",
     val visionMs: Long = 0L,
     val engineMs: Long = 0L,

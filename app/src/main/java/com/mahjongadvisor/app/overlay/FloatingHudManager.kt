@@ -43,6 +43,7 @@ class FloatingHudManager(private val context: Context) {
     private lateinit var pillContainer: LinearLayout
     private lateinit var pillTitle: TextView
     private lateinit var pillSub: TextView
+    private lateinit var pillVoiceBtn: TextView
 
     private lateinit var cardContainer: LinearLayout
     private lateinit var cardStatus: TextView
@@ -110,9 +111,13 @@ class FloatingHudManager(private val context: Context) {
 
     private fun buildPillView(parent: LinearLayout) {
         pillContainer = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = roundedBg("#E60F172A", "#38BDF8", radiusDp = 16, strokeDp = 2)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setPadding(dp(12), dp(7), dp(8), dp(7))
+        }
+        val textCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
         }
         pillTitle = TextView(context).apply {
             text = "麻将助手"
@@ -126,8 +131,25 @@ class FloatingHudManager(private val context: Context) {
             textSize = 11f
             maxLines = 1
         }
-        pillContainer.addView(pillTitle)
-        pillContainer.addView(pillSub)
+        textCol.addView(pillTitle)
+        textCol.addView(pillSub)
+
+        pillVoiceBtn = TextView(context).apply {
+            text = "🔊"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            background = roundedBg("#15803D", "#475569", radiusDp = 10, strokeDp = 1)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(10) }
+            setOnClickListener { AdvisorRuntime.onToggleVoice?.invoke() }
+        }
+
+        pillContainer.addView(textCol)
+        pillContainer.addView(pillVoiceBtn)
         parent.addView(pillContainer)
     }
 
@@ -365,6 +387,8 @@ class FloatingHudManager(private val context: Context) {
         pillTitle.text = mainTxt
         pillTitle.setTextColor(Color.parseColor(textHex))
         pillSub.text = subTxt
+        pillVoiceBtn.text = if (s.voiceEnabled) "🔊" else "🔇"
+        pillVoiceBtn.background = roundedBg(if (s.voiceEnabled) "#15803D" else "#DC2626", "#475569", 10, 1)
 
         if (!expanded) return
 

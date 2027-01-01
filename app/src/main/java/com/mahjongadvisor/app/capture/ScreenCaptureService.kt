@@ -89,15 +89,21 @@ class ScreenCaptureService : Service() {
         super.onCreate()
         templateStore = TileTemplateStore(this)
         vision = MahjongVision(templateStore)
-        announcer = VoiceAnnouncer(this)
+        announcer = VoiceAnnouncer(this) { _, msg ->
+            AdvisorRuntime.updateState { it.copy(ttsStatus = msg) }
+        }
+        announcer.enabled = AdvisorRuntime.config.value.voiceEnabled
+        announcer.speechRate = AdvisorRuntime.config.value.speechRate
         hud = FloatingHudManager(this)
 
         AdvisorRuntime.onLearnTile = { handIdx, realTileIdx -> handleLearnTile(handIdx, realTileIdx) }
         AdvisorRuntime.onToggleVoice = {
-            announcer.enabled = !announcer.enabled
-            if (announcer.enabled) announcer.speak("麻将语音助手已开启", force = true)
+            val next = !announcer.enabled
+            announcer.enabled = next
+            AdvisorRuntime.updateConfig(AdvisorRuntime.config.value.copy(voiceEnabled = next))
+            if (next) announcer.speak("语音播报已开启", force = true)
             else announcer.stopSpeaking()
-            AdvisorRuntime.updateState { it.copy(voiceEnabled = announcer.enabled) }
+            AdvisorRuntime.updateState { it.copy(voiceEnabled = next) }
             hud.update(AdvisorRuntime.state.value)
         }
         AdvisorRuntime.onReplayVoice = { announcer.replay() }
@@ -237,7 +243,10 @@ class ScreenCaptureService : Service() {
         if (cfg != lastConfig) {
             lastConfig = cfg
             engine = MahjongEngine(cfg)
+            announcer.enabled = cfg.voiceEnabled
             announcer.speechRate = cfg.speechRate
+            AdvisorRuntime.updateState { it.copy(voiceEnabled = cfg.voiceEnabled) }
+            hud.update(AdvisorRuntime.state.value)
             precompGen.incrementAndGet()
             precompPlan = null
             lastTenpaiWaits = null

@@ -71,8 +71,10 @@ data class RuleConfig(
     val enableSevenPairs: Boolean = true,
     val enableThirteenOrphans: Boolean = true,
     val preferBigFanEv: Boolean = true,
+    val preferPongWhenNotTenpai: Boolean = true,
     val requireVoidSuit: Boolean = false,
     val voidSuit: Int = -1,
+    val voiceEnabled: Boolean = true,
     val proactivePreTurnVoice: Boolean = true,
     val quietTenpaiMode: Boolean = true,
     val speechRate: Float = 1.22f

@@ -85,4 +85,20 @@ class MahjongEngineTest {
         assertTrue(hit.precomputedHit)
         assertEquals("discard", hit.mode)
     }
+
+    @Test
+    fun testNonTenpaiPongPrioritizedForKongChanceAndTenpaiPasses() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // 2-shanten hand where ponging 7p keeps shanten 2->2 -> should recommend Pong (可博补杠)!
+        val nonTenpai = hand("中2m2469s1236778p")
+        val plan1 = eng.precomputeWaitHand(nonTenpai)!!
+        val pong7p = plan1.pongs.getValue(Tile.CODE_TO_IDX.getValue("7p"))
+        assertTrue("Expected non-tenpai 7p pong to be recommended, got ${pong7p.reason}", pong7p.recommend)
+
+        // Already tenpai hand (55m pair in 45567m444s66p, M=1) -> ponging 6p breaks tenpai or isn't better -> Pass!
+        val tenpai = hand("45567m444s66p")
+        val plan2 = eng.precomputeWaitHand(tenpai)!!
+        val pong5m = plan2.pongs.getValue(Tile.CODE_TO_IDX.getValue("5m"))
+        assertFalse("Expected already-tenpai 5m pong to pass, got ${pong5m.reason}", pong5m.recommend)
+    }
 }

@@ -1109,7 +1109,11 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
                     rec = true
                     reason = if (isDragonPong) "碰完冲大三元/大番" else "碰完做大番"
                 }
-                else -> { reason = "碰后仍${shAfter}向听" }
+                config.preferPongWhenNotTenpai && shBefore > 0 && shAfter == shBefore && ukAfter >= (ukBefore * 0.52).toInt() -> {
+                    rec = true
+                    reason = "未听优先碰·锁刻可博补杠"
+                }
+                else -> { reason = if (shAfter > shBefore) "碰会掉向听($shBefore→$shAfter)" else "碰后进张骤减" }
             }
 
             val speak = if (rec) {

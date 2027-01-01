@@ -36,9 +36,12 @@ import com.mahjongadvisor.app.engine.MahjongEngine
 import com.mahjongadvisor.app.engine.RuleConfig
 import com.mahjongadvisor.app.engine.RulePreset
 import com.mahjongadvisor.app.engine.Tile
+import com.mahjongadvisor.app.tts.VoiceAnnouncer
 import com.mahjongadvisor.app.vision.TileTemplateStore
 
 class MainActivity : ComponentActivity() {
+
+    private var previewAnnouncer: VoiceAnnouncer? = null
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -68,8 +71,15 @@ class MainActivity : ComponentActivity() {
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         val templateStore = TileTemplateStore(this)
+        previewAnnouncer = VoiceAnnouncer(this) { _, msg ->
+            AdvisorRuntime.updateState { it.copy(ttsStatus = msg) }
+        }
         AdvisorRuntime.updateState {
-            it.copy(templatesCount = templateStore.entries.size, activeProfile = templateStore.activeProfile)
+            it.copy(
+                templatesCount = templateStore.entries.size,
+                activeProfile = templateStore.activeProfile,
+                voiceEnabled = AdvisorRuntime.config.value.voiceEnabled
+            )
         }
 
         setContent {
@@ -84,6 +94,26 @@ class MainActivity : ComponentActivity() {
                 MahjongAdvisorScreen(
                     onStartClick = { startAssistantFlow() },
                     onStopClick = { stopAssistant() },
+                    onToggleVoice = {
+                        if (AdvisorRuntime.state.value.running) {
+                            AdvisorRuntime.onToggleVoice?.invoke()
+                        } else {
+                            val next = !AdvisorRuntime.config.value.voiceEnabled
+                            AdvisorRuntime.updateConfig(AdvisorRuntime.config.value.copy(voiceEnabled = next))
+                            AdvisorRuntime.updateState { it.copy(voiceEnabled = next) }
+                            if (next) {
+                                previewAnnouncer?.enabled = true
+                                previewAnnouncer?.speak("声音播报已开启", force = true)
+                            } else {
+                                previewAnnouncer?.stopSpeaking()
+                            }
+                        }
+                    },
+                    onTestVoice = {
+                        previewAnnouncer?.enabled = true
+                        previewAnnouncer?.speechRate = AdvisorRuntime.config.value.speechRate
+                        previewAnnouncer?.speak("语音测试正常，准备打二条，听三万六万红中", force = true)
+                    },
                     onResetTemplates = {
                         templateStore.clearUserTemplates()
                         AdvisorRuntime.updateState { it.copy(templatesCount = templateStore.entries.size) }
@@ -92,6 +122,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onDestroy() {
+        previewAnnouncer?.shutdown()
+        previewAnnouncer = null
+        super.onDestroy()
     }
 
     private fun startAssistantFlow() {
@@ -115,6 +151,8 @@ class MainActivity : ComponentActivity() {
 private fun MahjongAdvisorScreen(
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
+    onToggleVoice: () -> Unit,
+    onTestVoice: () -> Unit,
     onResetTemplates: () -> Unit
 ) {
     val uiState by AdvisorRuntime.state.collectAsState()
@@ -185,6 +223,38 @@ private fun MahjongAdvisorScreen(
                         }
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = onToggleVoice,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (config.voiceEnabled) Color(0xFF15803D) else Color(0xFF475569)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (config.voiceEnabled) "🔊 语音播报：开" else "🔇 语音播报：关",
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onTestVoice,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("测试发声", color = Color(0xFF7DD3FC))
+                        }
+                    }
+                    Text(
+                        text = "语音状态：${uiState.ttsStatus}（悬浮窗胶囊右侧也可一键开关声音）",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+
                     if (uiState.running && uiState.advice != null) {
                         HorizontalDivider(color = Color(0xFF23304D))
                         Text(
@@ -226,6 +296,8 @@ private fun MahjongAdvisorScreen(
                                 .clickable {
                                     AdvisorRuntime.updateConfig(
                                         preset.toConfig().copy(
+                                            voiceEnabled = config.voiceEnabled,
+                                            preferPongWhenNotTenpai = config.preferPongWhenNotTenpai,
                                             proactivePreTurnVoice = config.proactivePreTurnVoice,
                                             quietTenpaiMode = config.quietTenpaiMode,
                                             speechRate = config.speechRate
@@ -261,6 +333,9 @@ private fun MahjongAdvisorScreen(
                     }
                     SwitchRow("大番期望优先（保豪华七对/清混一色）", config.preferBigFanEv) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, preferBigFanEv = on))
+                    }
+                    SwitchRow("未听牌优先碰（锁刻可博补杠，已听牌另判）", config.preferPongWhenNotTenpai) { on ->
+                        AdvisorRuntime.updateConfig(config.copy(preferPongWhenNotTenpai = on))
                     }
                     SwitchRow("四川定缺模式（必缺一门）", config.requireVoidSuit) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, requireVoidSuit = on))
@@ -326,7 +401,7 @@ private fun MahjongAdvisorScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("牌面模板库（已内置 32/34 张）", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
+                        Text("牌面模板库（已内置 ${uiState.templatesCount}/34 张）", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
                         TextButton(onClick = onResetTemplates) { Text("恢复默认") }
                     }
                     Text(
