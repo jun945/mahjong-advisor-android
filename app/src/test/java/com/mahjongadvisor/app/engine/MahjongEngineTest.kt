@@ -147,4 +147,24 @@ class MahjongEngineTest {
         val r = eng.analyze(hand("123m456s789p23m5p东西"), seen = seen)
         assertEquals("西", r.bestCode)
     }
+
+    @Test
+    fun testAddKongRecommendedInsteadOfDiscarding() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Real screenshot 00:28: already Ponged 北 (in myMelds), drew 4th 北 -> MUST recommend 补杠 北, NOT 打 北!
+        val r = eng.analyze(hand("45m346s34589p北"), myMelds = intArrayOf(Tile.NORTH))
+        assertNotNull("Expected 补杠 北, got ${r.action}", r.ankong)
+        assertTrue(r.ankong!!.isAddKong)
+        assertEquals(Tile.NORTH, r.ankong!!.idx)
+        assertEquals("补杠 北", r.action)
+    }
+
+    @Test
+    fun testDiscardOnlyAfterPongSkipsWin() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Real screenshot 00:23: 8 tiles after Ponging 南 & 4p -> analyzeDiscardOnly MUST return discard, not win!
+        val r = eng.analyzeDiscardOnly(hand("中79m55s789p"), myMelds = intArrayOf(Tile.SOUTH, 21))
+        assertEquals("discard", r.mode)
+        assertTrue(r.bestCode.isNotEmpty())
+    }
 }

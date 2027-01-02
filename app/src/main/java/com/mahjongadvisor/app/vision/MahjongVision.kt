@@ -1390,4 +1390,47 @@ class MahjongVision(private val store: TileTemplateStore) {
         }
         return if (bestS >= 0.30f) (bestIdx to bestS) else (-1 to bestS)
     }
+
+    /**
+     * Detect the golden "下一局" button on the bottom-right of the round-end settlement screen.
+     */
+    fun detectNextRoundButton(bmp: Bitmap): Rect? {
+        val W = bmp.width
+        val H = bmp.height
+        val rx1 = (W * 0.78f).toInt().coerceIn(0, W - 20)
+        val rx2 = (W * 0.99f).toInt().coerceIn(rx1 + 20, W)
+        val ry1 = (H * 0.74f).toInt().coerceIn(0, H - 20)
+        val ry2 = (H * 0.90f).toInt().coerceIn(ry1 + 20, H)
+        val rw = rx2 - rx1
+        val rh = ry2 - ry1
+        val px = IntArray(rw * rh)
+        bmp.getPixels(px, 0, rw, rx1, ry1, rw, rh)
+        val hsv = IntArray(3)
+
+        var minX = rw; var maxX = -1; var minY = rh; var maxY = -1
+        var goldCnt = 0
+        var y = 0
+        while (y < rh) {
+            val row = y * rw
+            var x = 0
+            while (x < rw) {
+                rgbToHsv(px[row + x], hsv)
+                if (hsv[0] in 16..34 && hsv[1] >= 100 && hsv[2] >= 190) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    goldCnt++
+                }
+                x += 3
+            }
+            y += 3
+        }
+        val bw = maxX - minX + 1
+        val bh = maxY - minY + 1
+        if (bw < W * 0.10f || bh < H * 0.045f) return null
+        val boxSamples = max(1, (bw / 3) * (bh / 3))
+        if (goldCnt.toFloat() / boxSamples < 0.42f) return null
+        return Rect(rx1 + minX, ry1 + minY, rx1 + maxX, ry1 + maxY)
+    }
 }

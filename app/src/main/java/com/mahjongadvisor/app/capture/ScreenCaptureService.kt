@@ -323,9 +323,12 @@ class ScreenCaptureService : Service() {
         refreshEngineIfConfigChanged()
         val cfg = lastConfig
 
-        // Fast skip if pixels haven't changed (unless auto-play is confirming a pending action)
+        // Fast skip if pixels haven't changed (NEVER skip when auto-play has a pending/post-pong/discard turn!)
         val sig = vision.quickFrameSignature(bmp)
-        if (sig == lastFrameSig && !(cfg.autoPlayEnabled && pendingAutoFrames == 1)) return
+        val nowMs = System.currentTimeMillis()
+        val keepAutoAlive = cfg.autoPlayEnabled && AutoPlayAccessibilityService.isConnected &&
+            (pendingAutoFrames > 0 || (nowMs - lastAutoClickMs < 4000L) || latestTiles.size % 3 == 2 || latestTiles.isEmpty())
+        if (sig == lastFrameSig && !keepAutoAlive) return
         lastFrameSig = sig
 
         val t0 = System.currentTimeMillis()
@@ -376,7 +379,7 @@ class ScreenCaptureService : Service() {
         }
 
         val t1 = System.currentTimeMillis()
-        val advice = if (tiles.isNotEmpty()) {
+        var advice = if (tiles.isNotEmpty()) {
             engine.analyze(tileIds, precomp = precompPlan, seen = latestSeenCounts, myMelds = latestMyMelds)
         } else null
         val engMs = System.currentTimeMillis() - t1
@@ -447,14 +450,32 @@ class ScreenCaptureService : Service() {
                 }
             }
         } else if (advice != null && advice.ok && (advice.mode == "win" || advice.ankong != null)) {
-            // Detect on-screen 胡/暗杠 buttons on own turn for Auto-Play!
+            // Detect on-screen 胡 / 暗杠 / 补杠 buttons on own turn!
             promptResult = vision.detectActionPrompt(bmp, meta, handCounts, emptyList(), cfg.wildTile, isOwnTurn = true)
+            // CRITICAL FIX: Right after Pong, you have n%3==2 tiles and MUST discard even if wild cards
+            // could form a winning hand! If there is NO "胡" button on screen, fall back to discard mode!
+            if (advice.mode == "win" && promptResult.active.not()) {
+                advice = engine.analyzeDiscardOnly(tileIds, seen = latestSeenCounts, myMelds = latestMyMelds)
+                if (advice.ankong != null) {
+                    promptResult = vision.detectActionPrompt(bmp, meta, handCounts, emptyList(), cfg.wildTile, isOwnTurn = true)
+                }
+            }
         }
 
-        // Optional Opt-In Auto-Play Execution (strictly gated: enabled + accessibility connected + 2 stable frames + cooldown!)
+        // Optional Opt-In Auto-Play Execution (including settlement "下一局" auto-tap!)
         var autoStatusMsg = ""
-        if (cfg.autoPlayEnabled && AutoPlayAccessibilityService.isConnected && advice != null && advice.ok) {
-            autoStatusMsg = maybeExecuteAutoPlay(bmp, tiles, advice, promptUi, promptResult)
+        if (cfg.autoPlayEnabled && AutoPlayAccessibilityService.isConnected) {
+            if (advice != null && advice.ok) {
+                autoStatusMsg = maybeExecuteAutoPlay(bmp, tiles, advice, promptUi, promptResult)
+            } else if (meta.status == "no_table") {
+                val nextRect = vision.detectNextRoundButton(bmp)
+                if (nextRect != null) {
+                    autoStatusMsg = maybeTapNextRound(bmp, nextRect)
+                } else {
+                    pendingAutoKey = ""
+                    pendingAutoFrames = 0
+                }
+            }
         } else {
             pendingAutoKey = ""
             pendingAutoFrames = 0
@@ -610,6 +631,31 @@ class ScreenCaptureService : Service() {
             svc.tap(px, py)
         }
         return "🤖 已执行：$label"
+    }
+
+    private fun maybeTapNextRound(bmp: Bitmap, nextRect: Rect): String {
+        val svc = AutoPlayAccessibilityService.instance ?: return ""
+        val key = "ap:next_round"
+        if (key == pendingAutoKey) {
+            pendingAutoFrames++
+        } else {
+            pendingAutoKey = key
+            pendingAutoFrames = 1
+            return "🤖 准备：点下一局"
+        }
+        val now = System.currentTimeMillis()
+        if (pendingAutoFrames < 2 || now - lastAutoClickMs < 2500L) {
+            return "🤖 准备：点下一局"
+        }
+        val metrics = resources.displayMetrics
+        val scaleX = metrics.widthPixels.toFloat() / max(1, bmp.width)
+        val scaleY = metrics.heightPixels.toFloat() / max(1, bmp.height)
+        lastAutoClickMs = now
+        pendingAutoKey = ""
+        pendingAutoFrames = 0
+        lastExecutedAutoKey = ""
+        svc.tap(nextRect.exactCenterX() * scaleX, nextRect.exactCenterY() * scaleY)
+        return "🤖 已执行：自动点下一局"
     }
 
     private fun launchBackgroundPrecompute(tileIds: List<Int>, seen: IntArray, myMelds: IntArray) {

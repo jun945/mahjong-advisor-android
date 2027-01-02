@@ -26,7 +26,8 @@ data class AnKongInfo(
     val code: String,
     val name: String,
     val speakName: String,
-    val shantenAfter: Int
+    val shantenAfter: Int,
+    val isAddKong: Boolean = false
 )
 
 data class AdviceResult(
@@ -1002,10 +1003,11 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
         M: Int,
         seen: IntArray,
         myMelds: IntArray,
-        voidSuit: Int
+        voidSuit: Int,
+        allowWin: Boolean = true
     ): AdviceResult {
         val n = counts.sum() + jokers
-        if (isWin(counts, jokers, M, myMelds, voidSuit)) {
+        if (allowWin && isWin(counts, jokers, M, myMelds, voidSuit)) {
             val fans = detectFanTypes(counts, jokers, M, myMelds)
             val fanStr = if (fans.isNotEmpty()) fans.joinToString("、") else "鸡胡自摸"
             val speak = if (fans.isNotEmpty()) "自摸${fans[0]}，胡牌！" else "自摸胡牌！"
@@ -1028,33 +1030,49 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
         val cands = bestDiscardsFromCounts(counts, jokers, M, seen, myMelds, voidSuit)
         val best = cands.first()
 
-        // Check 暗杠 (never break 13-orphans or luxury 7-pairs!)
+        // Check 补杠 (Add-Kong: 4th copy of an already-Ponged meld in myMelds!) & 暗杠 (4 copies in hand)
         val sh7p = if (M == 0) shantenSevenPairs(counts, jokers, 0) else 99
         val sh13 = if (M == 0) shanten13Yao(counts, jokers, 0) else 99
         val protectSpecial = (M == 0 && min(sh7p, sh13) <= best.shanten)
         var ankong: AnKongInfo? = null
         if (config.allowPongKong && !protectSpecial) {
-            for (g in 0 until Tile.COUNT) {
-                if (g == config.wildTile || counts[g] < 4) continue
-                if (voidSuit in 0..2 && g in (voidSuit * 9) until (voidSuit * 9 + 9)) continue
+            // 1. Check 补杠 (Add-Kong) first!
+            for (mTile in myMelds) {
+                if (mTile !in 0 until Tile.COUNT || mTile == config.wildTile || counts[mTile] < 1) continue
+                if (voidSuit in 0..2 && mTile in (voidSuit * 9) until (voidSuit * 9 + 9)) continue
                 val nc = counts.copyOf()
-                nc[g] -= 4
-                val shK = shanten(nc, jokers, M + 1)
+                nc[mTile] -= 1
+                val shK = shanten(nc, jokers, M)
                 if (shK <= best.shanten) {
-                    ankong = AnKongInfo(g, Tile.CODES[g], Tile.NAMES[g], Tile.SPEAK_NAMES[g], shK)
+                    ankong = AnKongInfo(mTile, Tile.CODES[mTile], Tile.NAMES[mTile], Tile.SPEAK_NAMES[mTile], shK, isAddKong = true)
                     break
+                }
+            }
+            // 2. Check 暗杠 (Concealed Kong)
+            if (ankong == null) {
+                for (g in 0 until Tile.COUNT) {
+                    if (g == config.wildTile || counts[g] < 4) continue
+                    if (voidSuit in 0..2 && g in (voidSuit * 9) until (voidSuit * 9 + 9)) continue
+                    val nc = counts.copyOf()
+                    nc[g] -= 4
+                    val shK = shanten(nc, jokers, M + 1)
+                    if (shK <= best.shanten) {
+                        ankong = AnKongInfo(g, Tile.CODES[g], Tile.NAMES[g], Tile.SPEAK_NAMES[g], shK, isAddKong = false)
+                        break
+                    }
                 }
             }
         }
 
         if (ankong != null) {
+            val kongLabel = if (ankong.isAddKong) "补杠" else "暗杠"
             return AdviceResult(
                 ok = true,
                 mode = "discard",
                 count = n,
                 meldsCount = M,
                 jokers = jokers,
-                action = "暗杠 ${ankong.name}",
+                action = "$kongLabel ${ankong.name}",
                 bestCode = ankong.code,
                 subtitle = "杠后补牌仍 ${ankong.shantenAfter}向听（不杠则打 ${best.name}）",
                 shanten = ankong.shantenAfter,
@@ -1062,7 +1080,7 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
                 waits = best.waits,
                 hasFan = best.hasFan,
                 fanTypes = best.fanTypes,
-                speak = "暗杠${ankong.speakName}！",
+                speak = "$kongLabel${ankong.speakName}！",
                 ankong = ankong,
                 candidates = cands.take(5),
                 activeVoidSuit = voidSuit
@@ -1433,6 +1451,25 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
         }
         val hit = precomp.draws[diffTile] ?: return null
         return hit.copy(precomputedHit = true, drawnName = Tile.NAMES[diffTile]) to diffTile
+    }
+
+    /**
+     * Force discard evaluation (skip win check), used right after Pong when the player
+     * MUST discard a tile even if wild cards could form a winning shape.
+     */
+    fun analyzeDiscardOnly(
+        tiles: List<Int>,
+        seen: IntArray = IntArray(Tile.COUNT),
+        myMelds: IntArray = intArrayOf()
+    ): AdviceResult {
+        val n = tiles.size
+        if (n == 0 || n > 14 || n % 3 != 2) {
+            return AdviceResult(ok = false, mode = "invalid", count = n)
+        }
+        val M = (14 - n) / 3
+        val (counts, jokers) = splitCountsAndJokers(tiles)
+        val voidSuit = resolveVoidSuit(counts, myMelds)
+        return analyzeTurnCounts(counts, jokers, M, seen, myMelds, voidSuit, allowWin = false)
     }
 
     fun analyze(
