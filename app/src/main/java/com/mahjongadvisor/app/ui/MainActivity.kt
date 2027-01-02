@@ -30,10 +30,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.mahjongadvisor.app.autoplay.AutoPlayAccessibilityService
 import com.mahjongadvisor.app.capture.AdvisorRuntime
 import com.mahjongadvisor.app.capture.ScreenCaptureService
 import com.mahjongadvisor.app.engine.MahjongEngine
-import com.mahjongadvisor.app.engine.RuleConfig
 import com.mahjongadvisor.app.engine.RulePreset
 import com.mahjongadvisor.app.engine.Tile
 import com.mahjongadvisor.app.tts.VoiceAnnouncer
@@ -78,7 +78,9 @@ class MainActivity : ComponentActivity() {
             it.copy(
                 templatesCount = templateStore.entries.size,
                 activeProfile = templateStore.activeProfile,
-                voiceEnabled = AdvisorRuntime.config.value.voiceEnabled
+                voiceEnabled = AdvisorRuntime.config.value.voiceEnabled,
+                autoPlayEnabled = AdvisorRuntime.config.value.autoPlayEnabled,
+                accessibilityReady = AutoPlayAccessibilityService.isConnected
             )
         }
 
@@ -114,6 +116,8 @@ class MainActivity : ComponentActivity() {
                         previewAnnouncer?.speechRate = AdvisorRuntime.config.value.speechRate
                         previewAnnouncer?.speak("语音测试正常，准备打二条，听三万六万红中", force = true)
                     },
+                    onToggleAutoPlay = { handleToggleAutoPlay() },
+                    onOpenAccessibility = { openAccessibilitySettings() },
                     onResetTemplates = {
                         templateStore.clearUserTemplates()
                         AdvisorRuntime.updateState { it.copy(templatesCount = templateStore.entries.size) }
@@ -124,10 +128,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        AdvisorRuntime.updateState {
+            it.copy(
+                accessibilityReady = AutoPlayAccessibilityService.isConnected,
+                autoPlayEnabled = AdvisorRuntime.config.value.autoPlayEnabled && AutoPlayAccessibilityService.isConnected
+            )
+        }
+        if (AdvisorRuntime.config.value.autoPlayEnabled && !AutoPlayAccessibilityService.isConnected) {
+            AdvisorRuntime.updateConfig(AdvisorRuntime.config.value.copy(autoPlayEnabled = false))
+        }
+    }
+
     override fun onDestroy() {
         previewAnnouncer?.shutdown()
         previewAnnouncer = null
         super.onDestroy()
+    }
+
+    private fun handleToggleAutoPlay() {
+        if (AdvisorRuntime.state.value.running) {
+            AdvisorRuntime.onToggleAutoPlay?.invoke()
+            return
+        }
+        val cur = AdvisorRuntime.config.value
+        val next = !cur.autoPlayEnabled
+        if (next && !AutoPlayAccessibilityService.isConnected) {
+            Toast.makeText(this, "请先在系统无障碍中开启「麻将实时助手 · 自动打牌」", Toast.LENGTH_LONG).show()
+            openAccessibilitySettings()
+            return
+        }
+        AdvisorRuntime.updateConfig(cur.copy(autoPlayEnabled = next))
+        AdvisorRuntime.updateState {
+            it.copy(
+                autoPlayEnabled = next,
+                accessibilityReady = AutoPlayAccessibilityService.isConnected,
+                autoPlayStatus = if (next) "自动打牌已开启" else "自动打牌已关闭"
+            )
+        }
+    }
+
+    private fun openAccessibilitySettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }.onFailure {
+            Toast.makeText(this, "请在系统设置中手动打开无障碍服务", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun startAssistantFlow() {
@@ -153,6 +200,8 @@ private fun MahjongAdvisorScreen(
     onStopClick: () -> Unit,
     onToggleVoice: () -> Unit,
     onTestVoice: () -> Unit,
+    onToggleAutoPlay: () -> Unit,
+    onOpenAccessibility: () -> Unit,
     onResetTemplates: () -> Unit
 ) {
     val uiState by AdvisorRuntime.state.collectAsState()
@@ -171,15 +220,14 @@ private fun MahjongAdvisorScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header
             Text(
-                text = "麻将实时助手",
+                text = "麻将实时助手 v1.2",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Black,
                 color = Color(0xFFF8FAFC)
             )
             Text(
-                text = "免 Root · 本地内存识牌 · 悬浮窗 + 原生中文语音 · 预判听牌/碰杠/大番",
+                text = "免 Root · 遮挡识别 · 精确碰杠与四家活张 · 语音 + 可选自动打牌",
                 fontSize = 12.sp,
                 color = Color(0xFF94A3B8)
             )
@@ -203,7 +251,7 @@ private fun MahjongAdvisorScreen(
                                 fontSize = 15.sp
                             )
                             Text(
-                                text = "模板库 ${uiState.templatesCount}/34 · 视 ${uiState.visionMs}ms · 算 ${uiState.engineMs}ms",
+                                text = "模板 ${uiState.templatesCount}/34 · 桌牌 ${uiState.seenTotal}张 · 视${uiState.visionMs}ms",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.sp
                             )
@@ -223,6 +271,7 @@ private fun MahjongAdvisorScreen(
                         }
                     }
 
+                    // Voice controls
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -249,13 +298,57 @@ private fun MahjongAdvisorScreen(
                             Text("测试发声", color = Color(0xFF7DD3FC))
                         }
                     }
+
+                    // Auto-Play controls (Opt-in, OFF by default)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = onToggleAutoPlay,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (config.autoPlayEnabled && uiState.accessibilityReady) Color(0xFF15803D) else Color(0xFF334155)
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = if (config.autoPlayEnabled && uiState.accessibilityReady) "🤖 自动打牌：开" else "🤖 自动打牌：关",
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAccessibility,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text(
+                                text = if (uiState.accessibilityReady) "无障碍已连" else "开启无障碍",
+                                color = if (uiState.accessibilityReady) Color(0xFF4ADE80) else Color(0xFFFBBF24)
+                            )
+                        }
+                    }
                     Text(
-                        text = "语音状态：${uiState.ttsStatus}（悬浮窗胶囊右侧也可一键开关声音）",
+                        text = "语音：${uiState.ttsStatus} · 自动打牌需先开无障碍（悬浮窗 🤖/🔊 可随时一键开关，遮挡时自动暂停）",
                         fontSize = 11.sp,
                         color = Color(0xFF94A3B8)
                     )
 
-                    if (uiState.running && uiState.advice != null) {
+                    if (uiState.running && uiState.occluded) {
+                        HorizontalDivider(color = Color(0xFF23304D))
+                        Text(
+                            text = "⚠ 屏幕被遮挡（已暂停建议与点击）",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFCD34D)
+                        )
+                        Text(
+                            text = uiState.occludedReason,
+                            fontSize = 12.sp,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    } else if (uiState.running && uiState.advice != null) {
                         HorizontalDivider(color = Color(0xFF23304D))
                         Text(
                             text = uiState.advice!!.action,
@@ -297,7 +390,10 @@ private fun MahjongAdvisorScreen(
                                     AdvisorRuntime.updateConfig(
                                         preset.toConfig().copy(
                                             voiceEnabled = config.voiceEnabled,
+                                            autoPlayEnabled = config.autoPlayEnabled,
                                             preferPongWhenNotTenpai = config.preferPongWhenNotTenpai,
+                                            protectPairs = config.protectPairs,
+                                            avoidRepeatDraw = config.avoidRepeatDraw,
                                             proactivePreTurnVoice = config.proactivePreTurnVoice,
                                             quietTenpaiMode = config.quietTenpaiMode,
                                             speechRate = config.speechRate
@@ -317,13 +413,22 @@ private fun MahjongAdvisorScreen(
                     }
 
                     HorizontalDivider(color = Color(0xFF23304D))
-                    Text("自定义规则与播报开关", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFFCBD5E1))
+                    Text("策略与播报开关", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFFCBD5E1))
 
                     SwitchRow("红中做鬼（赖子）", config.wildTile == Tile.ZHONG) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, wildTile = if (on) Tile.ZHONG else -1))
                     }
                     SwitchRow("鸡胡不能吃胡（只能自摸）", config.chickenHandSelfDrawOnly) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, chickenHandSelfDrawOnly = on))
+                    }
+                    SwitchRow("不轻易拆对（保对子碰杠/碰碰胡）", config.protectPairs) { on ->
+                        AdvisorRuntime.updateConfig(config.copy(protectPairs = on))
+                    }
+                    SwitchRow("未听牌优先碰（锁刻可博补杠，已听牌另判）", config.preferPongWhenNotTenpai) { on ->
+                        AdvisorRuntime.updateConfig(config.copy(preferPongWhenNotTenpai = on))
+                    }
+                    SwitchRow("防回头牌（同向听优先打熟张/绝张）", config.avoidRepeatDraw) { on ->
+                        AdvisorRuntime.updateConfig(config.copy(avoidRepeatDraw = on))
                     }
                     SwitchRow("允许七对 / 豪华七对", config.enableSevenPairs) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, enableSevenPairs = on))
@@ -333,9 +438,6 @@ private fun MahjongAdvisorScreen(
                     }
                     SwitchRow("大番期望优先（保豪华七对/清混一色）", config.preferBigFanEv) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, preferBigFanEv = on))
-                    }
-                    SwitchRow("未听牌优先碰（锁刻可博补杠，已听牌另判）", config.preferPongWhenNotTenpai) { on ->
-                        AdvisorRuntime.updateConfig(config.copy(preferPongWhenNotTenpai = on))
                     }
                     SwitchRow("四川定缺模式（必缺一门）", config.requireVoidSuit) { on ->
                         AdvisorRuntime.updateConfig(config.copy(preset = RulePreset.CUSTOM, requireVoidSuit = on))
@@ -406,7 +508,7 @@ private fun MahjongAdvisorScreen(
                     }
                     Text(
                         "适配其他麻将 App 或皮肤时，在悬浮窗展开卡片中点击识别不准的牌面，选择正确牌名即可永久保存该皮肤模板。\n" +
-                            "说明：本工具全程本地离线运行、不上传屏幕图像，仅限好友娱乐房与单机复盘练习使用。",
+                            "合规说明：本工具全程本地离线运行、不上传屏幕图像；自动打牌默认关闭，仅限单机练习与好友娱乐房使用。",
                         fontSize = 11.sp,
                         color = Color(0xFF94A3B8)
                     )

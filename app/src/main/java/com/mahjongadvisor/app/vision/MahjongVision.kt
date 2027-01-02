@@ -28,7 +28,11 @@ data class FrameMeta(
     val ty1: Int = 0,
     val ty2: Int = 0,
     val th: Int = 0,
-    val hasDrawnGap: Boolean = false
+    val hasDrawnGap: Boolean = false,
+    val occluded: Boolean = false,
+    val occludedReason: String = "",
+    val avgScore: Float = 1f,
+    val detectedOwnMelds: Int = 0
 )
 
 data class TableScanResult(
@@ -37,12 +41,26 @@ data class TableScanResult(
     val myMelds: IntArray
 )
 
+enum class ActionButtonType { PASS, PONG, KONG, HU }
+
+data class DetectedActionButton(
+    val type: ActionButtonType,
+    val rect: Rect
+)
+
 data class ActionPromptResult(
     val active: Boolean,
     val buttonCount: Int = 0,
+    val hasPass: Boolean = false,
+    val hasPong: Boolean = false,
+    val hasKong: Boolean = false,
+    val hasHu: Boolean = false,
+    val buttons: List<DetectedActionButton> = emptyList(),
     val targetIdx: Int = -1,
     val score: Float = 0f
-)
+) {
+    fun rectOf(type: ActionButtonType): Rect? = buttons.firstOrNull { it.type == type }?.rect
+}
 
 /**
  * Zero-native-dependency pure Kotlin Mahjong computer-vision recognizer.
@@ -88,7 +106,7 @@ class MahjongVision(private val store: TileTemplateStore) {
             if (y !in 0 until h) continue
             var x = 0
             while (x < w) {
-                val c = bmp.getPixel(x, y) and 0xF0F0F0 // quantize to ignore minor compression/dither noise
+                val c = bmp.getPixel(x, y) and 0xF0F0F0
                 hash = (hash xor c.toLong()) * 1099511628211L
                 x += stepX
             }
@@ -97,7 +115,65 @@ class MahjongVision(private val store: TileTemplateStore) {
     }
 
     /**
-     * Locate and segment bottom hand tiles in both full-screen and split-screen layouts.
+     * Quick-count visible own open melds on bottom-right of hand row (~1.5ms).
+     * Used to cross-check handCount + 3 * visibleMelds == 13 or 14 (occlusion detection!).
+     */
+    private fun countVisibleOwnMelds(bmp: Bitmap, gx2: Int, gw: Int, ty1: Int, ty2: Int, th: Int, handRight: Int): Int {
+        val W = bmp.width
+        val H = bmp.height
+        val mx1 = (handRight + (th * 0.10f).toInt()).coerceAtMost(W - 10)
+        val mx2 = (gx2 - (gw * 0.02f).toInt()).coerceAtLeast(mx1 + 1)
+        val my1 = ty1.coerceIn(0, H - 10)
+        val my2 = ty2.coerceIn(my1 + 10, H)
+        val mw = mx2 - mx1
+        val mh = my2 - my1
+        if (mw < th * 0.75f || mh < th * 0.40f) return 0
+
+        val mpx = IntArray(mw * mh)
+        bmp.getPixels(mpx, 0, mw, mx1, my1, mw, mh)
+        val hsv = IntArray(3)
+        val colW = BooleanArray(mw / 2)
+        for (xi in colW.indices) {
+            var wc = 0
+            var yy = 0
+            while (yy < mh) {
+                rgbToHsv(mpx[yy * mw + xi * 2], hsv)
+                if (hsv[2] > 175 && hsv[1] < 44) wc++
+                yy += 3
+            }
+            colW[xi] = wc > mh / 12
+        }
+        var ms = -1
+        var mgap = 0
+        var count = 0
+        for (xi in colW.indices) {
+            if (colW[xi]) {
+                if (ms == -1) ms = xi
+                mgap = 0
+            } else if (ms != -1) {
+                mgap++
+                if (mgap > 7) {
+                    val bw = (xi - mgap - ms) * 2
+                    if (bw >= th * 0.80f) {
+                        count += max(1, (bw / (th * 1.38f)).roundToInt()).coerceAtMost(4)
+                    }
+                    ms = -1
+                    mgap = 0
+                }
+            }
+        }
+        if (ms != -1) {
+            val bw = (colW.size - ms) * 2
+            if (bw >= th * 0.80f) {
+                count += max(1, (bw / (th * 1.38f)).roundToInt()).coerceAtMost(4)
+            }
+        }
+        return count.coerceAtMost(4)
+    }
+
+    /**
+     * Locate and segment bottom hand tiles in both full-screen and split-screen layouts,
+     * with built-in occlusion & modal-popup detection.
      */
     fun segmentHandTiles(bmp: Bitmap): Pair<List<Rect>, FrameMeta> {
         val W = bmp.width
@@ -111,6 +187,8 @@ class MahjongVision(private val store: TileTemplateStore) {
         val sh = max(1, (midY2 - midY1) / 4)
         val feltCol = IntArray(sw)
         val rowBuf = IntArray(W)
+        var darkPixels = 0
+        var totalMidPixels = 0
 
         var y = midY1
         while (y < midY2) {
@@ -118,6 +196,8 @@ class MahjongVision(private val store: TileTemplateStore) {
             for (xi in 0 until sw) {
                 rgbToHsv(rowBuf[xi * 4], hsv)
                 if (isFelt(hsv[0], hsv[1], hsv[2])) feltCol[xi]++
+                if (hsv[2] < 48) darkPixels++
+                totalMidPixels++
             }
             y += 4
         }
@@ -133,7 +213,12 @@ class MahjongVision(private val store: TileTemplateStore) {
                 feltCount++
             }
         }
-        if (feltCount < sw * 0.26f || gx1 < 0 || gx2 - gx1 < W * 0.28f) {
+        if (feltCount < sw * 0.24f || gx1 < 0 || gx2 - gx1 < W * 0.28f) {
+            // Check if a dimmed modal/settlement dialog is covering a mahjong screen vs totally outside game
+            val darkRatio = darkPixels.toFloat() / max(1, totalMidPixels)
+            if (feltCount >= sw * 0.08f && darkRatio > 0.35f) {
+                return emptyList<Rect>() to FrameMeta("occluded", occluded = true, occludedReason = "检测到弹窗或界面遮挡")
+            }
             return emptyList<Rect>() to FrameMeta("no_table")
         }
 
@@ -155,7 +240,6 @@ class MahjongVision(private val store: TileTemplateStore) {
             rowWhite[ri] = wc.toFloat() / gw2
         }
 
-        // Find tallest contiguous white band matching hand-tile height
         var bestStart = -1
         var bestLen = 0
         var curStart = -1
@@ -289,10 +373,60 @@ class MahjongVision(private val store: TileTemplateStore) {
         }
 
         if (tiles.isEmpty() || tiles.size > 14) {
-            return emptyList<Rect>() to FrameMeta("bad_count_${tiles.size}", gx1, gx2, ty1, ty2, th)
+            return emptyList<Rect>() to FrameMeta(
+                status = if (tiles.isNotEmpty()) "occluded" else "bad_count_0",
+                gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
+                occluded = tiles.size > 14,
+                occludedReason = if (tiles.size > 14) "手牌区存在弹窗/杂物干扰" else ""
+            )
         }
+
+        // Occlusion Guard A: Huge internal gap inside hand row (popup/floating window covering middle of hand!)
+        val maxNormalGap = (th * 0.90f).toInt()
+        val hasHugeInternalGap = gaps.any { it > maxNormalGap }
+        val hasMultipleGaps = gaps.count { it > 18 } >= 2
+        if (hasHugeInternalGap || hasMultipleGaps) {
+            return emptyList<Rect>() to FrameMeta(
+                status = "occluded",
+                gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
+                occluded = true,
+                occludedReason = "手牌中间被弹窗/悬浮窗遮挡"
+            )
+        }
+
+        // Occlusion Guard B: Cross-check hand tile count vs visible own open melds!
+        // In Mahjong: handCount + 3 * ownMelds MUST equal 13 or 14.
+        // If only 1..11 tiles are seen because an overlay covers part of the hand, ownMelds will be 0 -> OCCLUDED!
+        val n = tiles.size
+        val visibleOwnMelds = countVisibleOwnMelds(bmp, gx2, gw, ty1, ty2, th, tiles.last().right)
+        if (n % 3 == 0) {
+            return emptyList<Rect>() to FrameMeta(
+                status = "occluded",
+                gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
+                occluded = true,
+                occludedReason = "手牌疑似被遮挡（仅识别到${n}张）",
+                detectedOwnMelds = visibleOwnMelds
+            )
+        }
+        val expectedMelds = (14 - n) / 3
+        if (expectedMelds >= 1 && visibleOwnMelds < expectedMelds) {
+            // Double check: if hand starts way to the right (left side occluded!), definitely occluded!
+            return emptyList<Rect>() to FrameMeta(
+                status = "occluded",
+                gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
+                occluded = true,
+                occludedReason = "手牌被遮挡（仅见${n}张，明牌${visibleOwnMelds}组）",
+                detectedOwnMelds = visibleOwnMelds
+            )
+        }
+
         val hasGap = gaps.isNotEmpty() && gaps.last() > 14
-        return tiles to FrameMeta("ok", gx1, gx2, ty1, ty2, th, hasGap)
+        return tiles to FrameMeta(
+            status = "ok",
+            gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
+            hasDrawnGap = hasGap,
+            detectedOwnMelds = visibleOwnMelds
+        )
     }
 
     private fun cropNormalizedTile(bmp: Bitmap, box: Rect): Bitmap {
@@ -407,7 +541,6 @@ class MahjongVision(private val store: TileTemplateStore) {
         return 0.50f * full + 0.50f * min(top, bot)
     }
 
-    /** Fallback color + tight-ink classifier for unseen tiles or river-vs-hand scale differences. */
     private fun classifyFallback(pixels: IntArray): Triple<Int, Float, String> {
         val W = TileTemplateStore.TMPL_W
         val H = TileTemplateStore.TMPL_H
@@ -434,12 +567,10 @@ class MahjongVision(private val store: TileTemplateStore) {
         val greenR = greenCnt.toFloat() / total
         val darkR = darkCnt.toFloat() / total
 
-        // 1. 红中 (赖子 badge or pure centered red)
         if (cyanTr > 48 || (redR > 0.08f && greenR < 0.01f && darkR < 0.02f)) {
             return Triple(Tile.ZHONG, 0.90f, "cv_zhong")
         }
 
-        // 2. Padding-invariant tight-ink real-template matching (fixes river-vs-hand honors & 1s/8s!)
         val qInk = computeTightInk(pixels, W, H)
         val map = store.entries
         if (qInk != null && map.isNotEmpty()) {
@@ -462,7 +593,6 @@ class MahjongVision(private val store: TileTemplateStore) {
             }
         }
 
-        // 3. 1s vs 发 by red-dot signature
         if (greenR > 0.06f && redR > 0.002f && redR < 0.03f) {
             return Triple(9, 0.78f, "cv_1s")
         }
@@ -470,7 +600,6 @@ class MahjongVision(private val store: TileTemplateStore) {
             return Triple(Tile.FA, 0.74f, "cv_fa")
         }
 
-        // 4. Default to best tight-ink across all templates
         if (qInk != null && map.isNotEmpty()) {
             var bestIdx = 0; var bestS = -1f
             for (e in store.entryList) {
@@ -499,7 +628,6 @@ class MahjongVision(private val store: TileTemplateStore) {
 
         if (list.isNotEmpty()) {
             val qVec = computeFastVec(pixels, TileTemplateStore.TMPL_W, TileTemplateStore.TMPL_H)
-            // Shortlist top-4 by fast cosine dot product
             val top = list.map { it to dot(qVec, it.fastVec) }.sortedByDescending { it.second }.take(4)
             val scored = top.map { (e, _) -> e.idx to balancedNcc(pixels, e.rgb64x88) }.sortedByDescending { it.second }
             if (scored.isNotEmpty()) {
@@ -528,12 +656,16 @@ class MahjongVision(private val store: TileTemplateStore) {
 
     fun recognizeFrame(bmp: Bitmap, wildTile: Int = Tile.ZHONG): Pair<List<RecognizedTile>, FrameMeta> {
         val (boxes, meta) = segmentHandTiles(bmp)
-        if (boxes.isEmpty()) return emptyList<RecognizedTile>() to meta
+        if (boxes.isEmpty() || meta.occluded) return emptyList<RecognizedTile>() to meta
 
         val results = mutableListOf<RecognizedTile>()
+        var scoreSum = 0f
+        var lowConfCount = 0
         for ((i, box) in boxes.withIndex()) {
             val crop = cropNormalizedTile(bmp, box)
             val (tIdx, score, src) = recognizeTileBitmap(crop)
+            scoreSum += score
+            if (score < 0.48f || src == "unknown") lowConfCount++
             results.add(
                 RecognizedTile(
                     index = i,
@@ -545,6 +677,18 @@ class MahjongVision(private val store: TileTemplateStore) {
                     box = box,
                     crop = crop
                 )
+            )
+        }
+
+        val avgScore = scoreSum / max(1, results.size)
+        // Occlusion Guard C: Multiple tiles have low confidence (translucent overlay / animation / finger)
+        if (avgScore < 0.56f || lowConfCount >= 2) {
+            for (r in results) if (!r.crop.isRecycled) r.crop.recycle()
+            return emptyList<RecognizedTile>() to meta.copy(
+                status = "occluded",
+                occluded = true,
+                occludedReason = "牌面被遮挡或动画过渡中",
+                avgScore = avgScore
             )
         }
 
@@ -560,12 +704,13 @@ class MahjongVision(private val store: TileTemplateStore) {
                 }
             }
         }
-        return results to meta
+        return results to meta.copy(avgScore = avgScore)
     }
 
     /**
-     * Scan 4 rivers + bottom-right own melds for visible discarded/melded tiles.
-     * Called ONLY during waiting turns so discard-turn latency stays ~20ms.
+     * Perspective-calibrated 4-river + 4-player-meld table scanner.
+     * Accurately deducts every visible discarded and melded tile from live remaining counts!
+     * Rejects white modal popups (such as the in-game 听牌 hint box) so dead-tile counts stay clean.
      */
     fun detectTableTiles(bmp: Bitmap, meta: FrameMeta, handBoxes: List<Rect>, wildTile: Int): TableScanResult {
         val counts = IntArray(Tile.COUNT)
@@ -577,97 +722,140 @@ class MahjongVision(private val store: TileTemplateStore) {
         val gx1 = meta.gameX1
         val gx2 = meta.gameX2
         val gw = gx2 - gx1
-        val th = meta.th
-        val tcx = gx1 + gw / 2f
-
-        // 1. Scan 4 river zones around center table
-        data class RiverZone(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val tw: Float, val thE: Float, val rotDeg: Float)
-        val zones = listOf(
-            // Bottom river (upright 0 deg)
-            RiverZone(gx1 + (gw * 0.28f).toInt(), (H * 0.51f).toInt(), gx1 + (gw * 0.72f).toInt(), max((H * 0.53f).toInt(), meta.ty1 - 40), th * 0.402f, th * 0.46f, 0f),
-            // Top river (upside down 180 deg)
-            RiverZone(gx1 + (gw * 0.28f).toInt(), (H * 0.24f).toInt(), gx1 + (gw * 0.72f).toInt(), (H * 0.41f).toInt(), th * 0.368f, th * 0.42f, 180f),
-            // Left river (90 CW on screen -> rotate -90)
-            RiverZone(gx1 + (gw * 0.20f).toInt(), (H * 0.32f).toInt(), (tcx - gw * 0.08f).toInt(), (H * 0.56f).toInt(), th * 0.52f, th * 0.295f, -90f),
-            // Right river (90 CCW on screen -> rotate +90)
-            RiverZone((tcx + gw * 0.08f).toInt(), (H * 0.32f).toInt(), gx1 + (gw * 0.80f).toInt(), (H * 0.56f).toInt(), th * 0.55f, th * 0.30f, 90f)
-        )
-
+        val th = meta.th.toFloat()
+        val tcx = (gx1 + gx2) / 2f
         val hsv = IntArray(3)
-        for (z in zones) {
-            val zx1 = z.x1.coerceIn(0, W - 10)
-            val zy1 = z.y1.coerceIn(0, H - 10)
-            val zx2 = z.x2.coerceIn(zx1 + 10, W)
-            val zy2 = z.y2.coerceIn(zy1 + 10, H)
-            val zw = zx2 - zx1
-            val zh = zy2 - zy1
-            if (zw < 60 || zh < 50) continue
 
-            // Find tight white bounding box of discarded tiles in this zone (step 3px)
-            var bx1 = zw; var bx2 = -1; var by1 = zh; var by2 = -1
-            var whiteHits = 0
-            val px = IntArray(zw * zh)
-            bmp.getPixels(px, 0, zw, zx1, zy1, zw, zh)
+        fun scanSlot(x1f: Float, y1f: Float, x2f: Float, y2f: Float, rotDeg: Float, minNcc: Float) {
+            val x1 = x1f.roundToInt().coerceIn(0, W - 20)
+            val y1 = y1f.roundToInt().coerceIn(0, H - 20)
+            val x2 = x2f.roundToInt().coerceIn(x1 + 16, W)
+            val y2 = y2f.roundToInt().coerceIn(y1 + 16, H)
+            val sw = x2 - x1
+            val sh = y2 - y1
+            if (sw < 18 || sh < 18) return
+
+            // Fast check for white tile face + ink (rejects felt & giant featureless white popups!)
+            val px = IntArray(sw * sh)
+            bmp.getPixels(px, 0, sw, x1, y1, sw, sh)
+            var whiteCnt = 0
+            var feltCnt = 0
+            var inkCnt = 0
+            var samples = 0
             var yy = 0
-            while (yy < zh) {
-                val r = yy * zw
+            while (yy < sh) {
+                val r = yy * sw
                 var xx = 0
-                while (xx < zw) {
+                while (xx < sw) {
                     rgbToHsv(px[r + xx], hsv)
-                    if (hsv[2] > 178 && hsv[1] < 40) {
-                        if (xx < bx1) bx1 = xx
-                        if (xx > bx2) bx2 = xx
-                        if (yy < by1) by1 = yy
-                        if (yy > by2) by2 = yy
-                        whiteHits++
-                    }
+                    val isF = isFelt(hsv[0], hsv[1], hsv[2])
+                    if (isF) feltCnt++
+                    if (hsv[2] > 168 && hsv[1] < 46) whiteCnt++
+                    if (!isF && (hsv[1] > 55 || hsv[2] < 120)) inkCnt++
+                    samples++
                     xx += 3
                 }
                 yy += 3
             }
-            if (whiteHits < 120 || bx2 - bx1 < z.tw * 0.65f || by2 - by1 < z.thE * 0.65f) continue
+            if (samples < 20) return
+            val whiteR = whiteCnt.toFloat() / samples
+            val feltR = feltCnt.toFloat() / samples
+            val inkR = inkCnt.toFloat() / samples
+            if (whiteR < 0.24f || feltR > 0.36f || inkR < 0.022f) return
 
-            val bw = bx2 - bx1 + 1
-            val bh = by2 - by1 + 1
-            val nx = max(1, (bw / z.tw).roundToInt()).coerceAtMost(8)
-            val ny = max(1, (bh / z.thE).roundToInt()).coerceAtMost(6)
-            val cw = bw.toFloat() / nx
-            val ch = bh.toFloat() / ny
-            if (cw !in (z.tw * 0.68f)..(z.tw * 1.42f) || ch !in (z.thE * 0.68f)..(z.thE * 1.42f)) continue
+            val sub = Bitmap.createBitmap(bmp, x1, y1, sw, sh)
+            val oriented = if (rotDeg != 0f) {
+                val m = Matrix().apply { postRotate(rotDeg) }
+                val r = Bitmap.createBitmap(sub, 0, 0, sub.width, sub.height, m, true)
+                sub.recycle()
+                r
+            } else sub
+            val norm = Bitmap.createScaledBitmap(oriented, TileTemplateStore.TMPL_W, TileTemplateStore.TMPL_H, true)
+            if (norm !== oriented) oriented.recycle()
 
-            for (r in 0 until ny) {
-                for (c in 0 until nx) {
-                    val cx1 = zx1 + bx1 + (c * cw).roundToInt()
-                    val cy1 = zy1 + by1 + (r * ch).roundToInt()
-                    val ccw = cw.roundToInt().coerceIn(20, W - cx1)
-                    val cch = ch.roundToInt().coerceIn(20, H - cy1)
-                    val norm = cropRiverFace(bmp, cx1, cy1, ccw, cch, z.rotDeg) ?: continue
-                    val idx = recognizeRiverBitmap(norm, wildTile)
-                    norm.recycle()
-                    if (idx in 0 until Tile.COUNT && counts[idx] < 4) counts[idx]++
-                }
+            val (idx, sc) = recognizeRiverBitmapWithScore(norm, wildTile)
+            norm.recycle()
+            if (idx in 0 until Tile.COUNT && sc >= minNcc && counts[idx] < 4) {
+                counts[idx]++
+            }
+        }
+
+        // 1A. Bottom river (3 rows x 6 cols, upright 0 deg)
+        val bRows = arrayOf(
+            floatArrayOf(0.541f, 0.590f, 0.376f),
+            floatArrayOf(0.591f, 0.642f, 0.402f),
+            floatArrayOf(0.644f, 0.699f, 0.428f)
+        )
+        for (row in bRows) {
+            val pitch = th * row[2]
+            val tw = pitch * 0.89f
+            val ry1 = row[0] * H
+            val ry2 = row[1] * H
+            for (c in 0 until 6) {
+                val cx = tcx + (c - 2.5f) * pitch
+                scanSlot(cx - tw / 2f, ry1, cx + tw / 2f, ry2, 0f, 0.54f)
+            }
+        }
+
+        // 1B. Top river (3 rows x 6 cols, rotated 180 deg)
+        val tRows = arrayOf(
+            floatArrayOf(0.324f, 0.367f, 0.354f),
+            floatArrayOf(0.283f, 0.323f, 0.340f),
+            floatArrayOf(0.242f, 0.282f, 0.340f)
+        )
+        for (row in tRows) {
+            val pitch = th * row[2]
+            val tw = pitch * 0.90f
+            val ry1 = row[0] * H
+            val ry2 = row[1] * H
+            for (c in 0 until 6) {
+                val cx = tcx + (c - 2.5f) * pitch
+                scanSlot(cx - tw / 2f, ry1, cx + tw / 2f, ry2, 180f, 0.54f)
+            }
+        }
+
+        // 1C. Left & Right rivers (6 rows x 3 cols, mirror-symmetric around tcx, distances in th units!)
+        val lrRows = arrayOf(
+            floatArrayOf(0.342f, 0.378f, 1.32f, 0.500f),
+            floatArrayOf(0.376f, 0.415f, 1.35f, 0.515f),
+            floatArrayOf(0.412f, 0.451f, 1.38f, 0.530f),
+            floatArrayOf(0.448f, 0.488f, 1.41f, 0.545f),
+            floatArrayOf(0.484f, 0.525f, 1.44f, 0.560f),
+            floatArrayOf(0.521f, 0.564f, 1.47f, 0.575f)
+        )
+        for (row in lrRows) {
+            val ry1 = row[0] * H
+            val ry2 = row[1] * H
+            val innerTh = row[2]
+            val stepTh = row[3]
+            val tw = stepTh * th * 0.84f
+            for (col in 0 until 3) {
+                val dist = (innerTh + col * stepTh) * th
+                // Left river (-90 deg)
+                scanSlot(tcx - dist - tw / 2f, ry1, tcx - dist + tw / 2f, ry2, -90f, 0.49f)
+                // Right river (+90 deg)
+                scanSlot(tcx + dist - tw / 2f, ry1, tcx + dist + tw / 2f, ry2, 90f, 0.49f)
             }
         }
 
         // 2. Scan bottom-right own open melds (right of hand tiles)
         if (handBoxes.isNotEmpty()) {
-            val mx1 = (handBoxes.last().right + 28).coerceAtMost(W - 10)
-            val mx2 = (gx2 - (gw * 0.03f).toInt()).coerceAtLeast(mx1 + 1)
+            val mx1 = (handBoxes.last().right + (th * 0.10f).toInt()).coerceAtMost(W - 10)
+            val mx2 = (gx2 - (gw * 0.02f).toInt()).coerceAtLeast(mx1 + 1)
             val my1 = meta.ty1.coerceIn(0, H - 10)
             val my2 = meta.ty2.coerceIn(my1 + 10, H)
             val mw = mx2 - mx1
             val mh = my2 - my1
-            if (mw > th * 0.85f && mh > th * 0.45f) {
+            if (mw > th * 0.80f && mh > th * 0.42f) {
                 val mpx = IntArray(mw * mh)
                 bmp.getPixels(mpx, 0, mw, mx1, my1, mw, mh)
-                // Column white profile to separate multiple melds (1..4 melds)
                 val colW = BooleanArray(mw / 2)
                 for (xi in colW.indices) {
                     var wc = 0
                     var yy = 0
                     while (yy < mh) {
                         rgbToHsv(mpx[yy * mw + xi * 2], hsv)
-                        if (hsv[2] > 175 && hsv[1] < 42) wc++
+                        if (hsv[2] > 175 && hsv[1] < 44) wc++
                         yy += 3
                     }
                     colW[xi] = wc > mh / 12
@@ -678,24 +866,25 @@ class MahjongVision(private val store: TileTemplateStore) {
                     if (colW[xi]) { if (ms == -1) ms = xi; mgap = 0 }
                     else if (ms != -1) {
                         mgap++
-                        if (mgap > 8) { mBlocks.add(ms * 2 to (xi - mgap) * 2); ms = -1; mgap = 0 }
+                        if (mgap > 7) { mBlocks.add(ms * 2 to (xi - mgap) * 2); ms = -1; mgap = 0 }
                     }
                 }
                 if (ms != -1) mBlocks.add(ms * 2 to (mw - 1))
 
                 for ((mb1, mb2) in mBlocks) {
                     val mbw = mb2 - mb1
-                    if (mbw < th * 0.85f) continue
+                    if (mbw < th * 0.80f) continue
                     val nTiles = (mbw / (th * 0.44f)).roundToInt().coerceIn(3, 4)
                     val cw = mbw / nTiles
                     var bestIdx = -1; var bestS = -1f
+                    // Avoid middle tile (index 1) which often has golden Pong arrow overlay!
                     for (ti in intArrayOf(0, nTiles - 1)) {
                         val norm = cropRiverFace(bmp, mx1 + mb1 + ti * cw, my1, cw, mh, 0f) ?: continue
                         val (idx, s) = recognizeRiverBitmapWithScore(norm, wildTile)
                         norm.recycle()
                         if (idx >= 0 && s > bestS) { bestS = s; bestIdx = idx }
                     }
-                    if (bestIdx in 0 until Tile.COUNT) {
+                    if (bestIdx in 0 until Tile.COUNT && bestS >= 0.48f) {
                         counts[bestIdx] = min(4, counts[bestIdx] + nTiles)
                         myMelds.add(bestIdx)
                     }
@@ -703,7 +892,88 @@ class MahjongVision(private val store: TileTemplateStore) {
             }
         }
 
+        // 3. Scan top opponent's open melds [y: 0.095..0.170*H, x: tcx-3.6*th .. tcx+0.1*th]
+        scanHorizontalOpponentMelds(bmp, (tcx - th * 3.6f).toInt().coerceAtLeast(gx1), (H * 0.095f).toInt(), (tcx + th * 0.1f).toInt().coerceAtMost(gx2), (H * 0.175f).toInt(), th, wildTile, counts)
+
         return TableScanResult(counts, counts.sum(), myMelds.toIntArray())
+    }
+
+    private fun scanHorizontalOpponentMelds(
+        bmp: Bitmap,
+        rx1: Int,
+        ry1: Int,
+        rx2: Int,
+        ry2: Int,
+        th: Float,
+        wildTile: Int,
+        counts: IntArray
+    ) {
+        val rw = rx2 - rx1
+        val rh = ry2 - ry1
+        if (rw < th * 0.8f || rh < th * 0.25f) return
+        val px = IntArray(rw * rh)
+        bmp.getPixels(px, 0, rw, rx1, ry1, rw, rh)
+        val hsv = IntArray(3)
+        val colW = BooleanArray(rw / 2)
+        for (xi in colW.indices) {
+            var wc = 0
+            var yy = 0
+            while (yy < rh) {
+                rgbToHsv(px[yy * rw + xi * 2], hsv)
+                if (hsv[2] > 178 && hsv[1] < 40) wc++
+                yy += 2
+            }
+            colW[xi] = wc > rh / 8
+        }
+        var ms = -1; var mgap = 0
+        val blocks = mutableListOf<Pair<Int, Int>>()
+        for (xi in colW.indices) {
+            if (colW[xi]) { if (ms == -1) ms = xi; mgap = 0 }
+            else if (ms != -1) {
+                mgap++
+                if (mgap > 7) {
+                    if ((xi - mgap - ms) * 2 >= th * 0.65f) blocks.add(ms * 2 to (xi - mgap) * 2)
+                    ms = -1; mgap = 0
+                }
+            }
+        }
+        if (ms != -1 && (colW.size - ms) * 2 >= th * 0.65f) blocks.add(ms * 2 to (rw - 1))
+
+        for ((b1, b2) in blocks) {
+            val bw = b2 - b1
+            // Find vertical white span inside this block (Kong has a 4th tile stacked on top -> taller!)
+            var minY = rh; var maxY = -1
+            var yy = 0
+            while (yy < rh) {
+                var wc = 0
+                var xx = b1
+                while (xx < b2) {
+                    rgbToHsv(px[yy * rw + xx], hsv)
+                    if (hsv[2] > 178 && hsv[1] < 40) wc++
+                    xx += 3
+                }
+                if (wc > bw / 14) {
+                    if (yy < minY) minY = yy
+                    if (yy > maxY) maxY = yy
+                }
+                yy += 2
+            }
+            if (maxY - minY < th * 0.20f) continue
+            val isKong = (maxY - minY) > th * 0.40f
+            val tileW = bw / 3
+            val tileY1 = max(minY, maxY - (th * 0.34f).toInt())
+            var bestIdx = -1; var bestS = -1f
+            // Sample left and right tiles (skip middle tile with golden Pong arrow!)
+            for (ti in intArrayOf(0, 2)) {
+                val norm = cropRiverFace(bmp, rx1 + b1 + ti * tileW, ry1 + tileY1, tileW, maxY - tileY1, 0f) ?: continue
+                val (idx, s) = recognizeRiverBitmapWithScore(norm, wildTile)
+                norm.recycle()
+                if (idx >= 0 && s > bestS) { bestS = s; bestIdx = idx }
+            }
+            if (bestIdx in 0 until Tile.COUNT && bestS >= 0.52f) {
+                counts[bestIdx] = min(4, counts[bestIdx] + if (isKong) 4 else 3)
+            }
+        }
     }
 
     private fun cropRiverFace(bmp: Bitmap, x: Int, y: Int, w: Int, h: Int, rotDeg: Float): Bitmap? {
@@ -714,7 +984,6 @@ class MahjongVision(private val store: TileTemplateStore) {
         val th = (h * (if (isHoriz) 0.85f else 0.83f)).toInt().coerceIn(4, bmp.height - ty1)
         val sub = Bitmap.createBitmap(bmp, tx1, ty1, tw, th)
 
-        // Check tile face has enough white ivory (rejects empty corner cells in L-shaped rivers)
         val px = IntArray(tw * th)
         sub.getPixels(px, 0, tw, 0, 0, tw, th)
         val hsv = IntArray(3)
@@ -723,7 +992,7 @@ class MahjongVision(private val store: TileTemplateStore) {
             rgbToHsv(px[i], hsv)
             if (hsv[2] > 170 && hsv[1] < 48) wc++
         }
-        if (wc.toFloat() / max(1, px.size / 2) < 0.25f) {
+        if (wc.toFloat() / max(1, px.size / 2) < 0.24f) {
             sub.recycle()
             return null
         }
@@ -740,9 +1009,6 @@ class MahjongVision(private val store: TileTemplateStore) {
         return scaled
     }
 
-    private fun recognizeRiverBitmap(norm: Bitmap, wildTile: Int): Int =
-        recognizeRiverBitmapWithScore(norm, wildTile).first
-
     private fun recognizeRiverBitmapWithScore(norm: Bitmap, wildTile: Int): Pair<Int, Float> {
         val list = store.entryList
         if (list.isEmpty()) return -1 to 0f
@@ -757,12 +1023,11 @@ class MahjongVision(private val store: TileTemplateStore) {
 
         var bestIdx = -1; var bestS = -1f
         for ((e, _) in top) {
-            val s = shiftedRgbNcc(pixels, e.rgb64x88, 6, 82, 6, 58, maxShift = 4)
+            val s = shiftedRgbNcc(pixels, e.rgb64x88, 6, 82, 4, 60, maxShift = 4)
             if (s > bestS) { bestS = s; bestIdx = e.idx }
         }
-        if (bestIdx >= 0 && bestS >= 0.56f) return bestIdx to bestS
+        if (bestIdx >= 0 && bestS >= 0.48f) return bestIdx to bestS
 
-        // Try tight-ink fallback for honors on tilted river tiles
         val qInk = computeTightInk(pixels, W, H)
         if (qInk != null) {
             var iBest = -1; var iS = -1f
@@ -777,88 +1042,350 @@ class MahjongVision(private val store: TileTemplateStore) {
     }
 
     /**
-     * Detect on-screen glowing golden 碰/杠/胡 action buttons & identify which pair/triplet was discarded.
+     * Accurately detect OWN on-screen action buttons ([胡] [杠] [碰] [过]):
+     * 1. Requires the teal/cyan "过" button on the right -> 100% eliminates opponent Pong/Kong bursts,
+     *    banners, and center turn indicators!
+     * 2. Segments each golden/red action button on the exact same row to the left of "过" with Rects.
+     * 3. Locates the orange discard pointer strictly ABOVE the action buttons (never polluted by gold buttons!)
+     *    and matches the exact river tile beneath it with side-calibrated orientation.
      */
-    fun detectActionPrompt(bmp: Bitmap, meta: FrameMeta, pairTileIndices: List<Int>, wildTile: Int): ActionPromptResult {
+    fun detectActionPrompt(
+        bmp: Bitmap,
+        meta: FrameMeta,
+        handCounts: IntArray,
+        candidateIndices: List<Int>,
+        wildTile: Int,
+        isOwnTurn: Boolean = false
+    ): ActionPromptResult {
         if (meta.status != "ok" || meta.th <= 0) return ActionPromptResult(false)
         val W = bmp.width
         val H = bmp.height
         val gw = meta.gameX2 - meta.gameX1
-        val by1 = max(0, meta.ty1 - (H * 0.22f).toInt())
-        val by2 = max(by1 + 20, meta.ty1 - 12)
-        val bx1 = meta.gameX1 + (gw * 0.30f).toInt()
-        val bx2 = (meta.gameX2 - (gw * 0.04f).toInt()).coerceAtLeast(bx1 + 20)
-        val rw = bx2 - bx1
-        val rh = by2 - by1
-
-        val px = IntArray(rw * rh)
-        bmp.getPixels(px, 0, rw, bx1, by1, rw, rh)
         val hsv = IntArray(3)
-        var goldCount = 0
+
+        // 1. Detect cyan/teal "过" button strictly in [x: gx1+0.70*gw .. gx1+0.92*gw, y: 0.54*H .. ty1-8]
+        val cx1 = (meta.gameX1 + (gw * 0.70f).toInt()).coerceIn(0, W - 20)
+        val cx2 = (meta.gameX1 + (gw * 0.92f).toInt()).coerceIn(cx1 + 20, W)
+        val cy1 = (H * 0.54f).toInt().coerceIn(0, H - 20)
+        val cy2 = min((H * 0.76f).toInt(), meta.ty1 - 8).coerceIn(cy1 + 20, H)
+        val cw = cx2 - cx1
+        val ch = cy2 - cy1
+        val cpx = IntArray(cw * ch)
+        bmp.getPixels(cpx, 0, cw, cx1, cy1, cw, ch)
+
+        var cMinX = cw; var cMaxX = -1; var cMinY = ch; var cMaxY = -1
+        var cyanCnt = 0
         var y = 0
-        while (y < rh) {
-            val row = y * rw
+        while (y < ch) {
+            val row = y * cw
             var x = 0
-            while (x < rw) {
-                rgbToHsv(px[row + x], hsv)
-                if (hsv[0] in 10..34 && hsv[1] > 105 && hsv[2] > 175) goldCount++
+            while (x < cw) {
+                rgbToHsv(cpx[row + x], hsv)
+                if (hsv[0] in 84..104 && hsv[1] >= 115 && hsv[2] >= 140) {
+                    if (x < cMinX) cMinX = x
+                    if (x > cMaxX) cMaxX = x
+                    if (y < cMinY) cMinY = y
+                    if (y > cMaxY) cMaxY = y
+                    cyanCnt++
+                }
                 x += 3
             }
             y += 3
         }
-        // A 220x220 golden button at 3x3 step has ~3500+ golden pixels
-        val minGold = max(600, ((meta.th * 0.6f) * (meta.th * 0.6f) / 14f).toInt())
-        if (goldCount < minGold) return ActionPromptResult(false)
+        val minCyan = max(180, ((meta.th * 0.35f) * (meta.th * 0.35f) / 16f).toInt())
+        if (cyanCnt < minCyan || cMaxX - cMinX < meta.th * 0.35f || cMaxY - cMinY < meta.th * 0.35f) {
+            return ActionPromptResult(false)
+        }
+        val passRect = Rect(cx1 + cMinX, cy1 + cMinY, cx1 + cMaxX, cy1 + cMaxY)
 
-        val cands = pairTileIndices.filter { it != wildTile }
-        if (cands.isEmpty()) return ActionPromptResult(true, 1, -1, 0f)
-        if (cands.size == 1) return ActionPromptResult(true, 1, cands[0], 1f)
+        // 2. Segment circular golden (碰/杠) or red-orange (胡) buttons strictly to the LEFT of "过" on the SAME row!
+        val ay1 = max(0, passRect.top - (passRect.height() * 0.30f).toInt())
+        val ay2 = min(H, passRect.bottom + (passRect.height() * 0.30f).toInt())
+        val ax1 = (meta.gameX1 + (gw * 0.18f).toInt()).coerceIn(0, passRect.left - 10)
+        val ax2 = max(ax1 + 20, passRect.left - (passRect.width() * 0.10f).toInt())
+        val aw = ax2 - ax1
+        val ah = ay2 - ay1
+        val apx = IntArray(aw * ah)
+        bmp.getPixels(apx, 0, aw, ax1, ay1, aw, ah)
 
-        // Multiple pairs/triplets: find orange discard pointer on center table & match tile directly below it
-        val mx1 = meta.gameX1 + (gw * 0.16f).toInt()
-        val mx2 = meta.gameX1 + (gw * 0.84f).toInt()
-        val my1 = (H * 0.18f).toInt()
-        val my2 = max(my1 + 20, by1 + 20)
-        val mw = mx2 - mx1; val mh = my2 - my1
+        val colGold = IntArray(aw / 3)
+        val colRed = IntArray(aw / 3)
+        for (xi in colGold.indices) {
+            val px = xi * 3
+            var gc = 0
+            var rc = 0
+            var yy = 0
+            while (yy < ah) {
+                rgbToHsv(apx[yy * aw + px], hsv)
+                if (hsv[0] in 11..34 && hsv[1] >= 115 && hsv[2] >= 175) gc++
+                else if ((hsv[0] <= 10 || hsv[0] >= 166) && hsv[1] >= 135 && hsv[2] >= 160) rc++
+                yy += 3
+            }
+            colGold[xi] = gc
+            colRed[xi] = rc
+        }
+
+        // Group contiguous button columns (gap > 10% of pass button width splits adjacent circular buttons)
+        val gapThresh = max(6, (passRect.width() * 0.10f / 3f).toInt())
+        val colThresh = max(4, (passRect.height() * 0.16f / 3f).toInt())
+        data class RawBtn(val rect: Rect, val goldPx: Int, val redPx: Int)
+        val rawBtns = mutableListOf<RawBtn>()
+        var bs = -1
+        var bgap = 0
+        var sumG = 0
+        var sumR = 0
+        for (xi in colGold.indices) {
+            val active = (colGold[xi] + colRed[xi]) >= colThresh
+            if (active) {
+                if (bs == -1) { bs = xi; sumG = 0; sumR = 0 }
+                sumG += colGold[xi]
+                sumR += colRed[xi]
+                bgap = 0
+            } else if (bs != -1) {
+                bgap++
+                if (bgap > gapThresh) {
+                    val bx1 = ax1 + bs * 3
+                    val bx2 = ax1 + (xi - bgap) * 3
+                    if (bx2 - bx1 >= passRect.width() * 0.45f) {
+                        rawBtns.add(RawBtn(Rect(bx1, passRect.top, bx2, passRect.bottom), sumG, sumR))
+                    }
+                    bs = -1; bgap = 0
+                }
+            }
+        }
+        if (bs != -1) {
+            val bx1 = ax1 + bs * 3
+            val bx2 = ax1 + colGold.size * 3
+            if (bx2 - bx1 >= passRect.width() * 0.45f) {
+                rawBtns.add(RawBtn(Rect(bx1, passRect.top, bx2, passRect.bottom), sumG, sumR))
+            }
+        }
+        if (rawBtns.isEmpty()) return ActionPromptResult(false)
+
+        // 3. Identify target tile from the orange discard pointer strictly ABOVE the action buttons (if wait turn)
+        var targetIdx = -1
+        var targetScore = 0f
+        val cands = candidateIndices.distinct().filter { it != wildTile }
+        if (!isOwnTurn && cands.isNotEmpty()) {
+            val (tIdx, tScore) = matchOrangePointerTile(bmp, meta, passRect.top, cands)
+            targetIdx = tIdx
+            targetScore = tScore
+            if (targetIdx < 0 && cands.size == 1 && rawBtns.size == 1) {
+                // Only one possible pair/wait and one action button
+                targetIdx = cands[0]
+                targetScore = 0.75f
+            }
+        }
+
+        // 4. Classify each button cleanly (Tencent Happy Mahjong left-to-right order: [胡] [杠] [碰] [过])
+        val detected = mutableListOf<DetectedActionButton>()
+        var hasHu = false
+        var hasKong = false
+        var hasPong = false
+
+        val nonHuBtns = mutableListOf<RawBtn>()
+        for (rb in rawBtns) {
+            val total = max(1, rb.goldPx + rb.redPx)
+            val redRatio = rb.redPx.toFloat() / total
+            if (redRatio > 0.25f) {
+                hasHu = true
+                detected.add(DetectedActionButton(ActionButtonType.HU, rb.rect))
+            } else {
+                nonHuBtns.add(rb)
+            }
+        }
+
+        when {
+            nonHuBtns.size >= 2 -> {
+                // Left = 杠, Right = 碰 (if 3 non-red buttons, leftmost is 胡!)
+                if (nonHuBtns.size >= 3 && !hasHu) {
+                    hasHu = true
+                    detected.add(DetectedActionButton(ActionButtonType.HU, nonHuBtns[0].rect))
+                    hasKong = true
+                    detected.add(DetectedActionButton(ActionButtonType.KONG, nonHuBtns[1].rect))
+                    hasPong = true
+                    detected.add(DetectedActionButton(ActionButtonType.PONG, nonHuBtns[2].rect))
+                } else {
+                    hasKong = true
+                    detected.add(DetectedActionButton(ActionButtonType.KONG, nonHuBtns[0].rect))
+                    hasPong = true
+                    detected.add(DetectedActionButton(ActionButtonType.PONG, nonHuBtns[1].rect))
+                }
+            }
+            nonHuBtns.size == 1 -> {
+                val r = nonHuBtns[0].rect
+                if (isOwnTurn) {
+                    // Own turn with 1 golden button + 过 is 暗杠/补杠 (or 胡 if winning hand; handled by caller)
+                    hasKong = true
+                    detected.add(DetectedActionButton(ActionButtonType.KONG, r))
+                } else {
+                    // Wait turn with ONLY 1 golden button + 过:
+                    // If we hold 3 copies of targetIdx, Tencent shows BOTH 杠 & 碰 (2 buttons),
+                    // so 1 golden button is NEVER 明杠 — it is 碰 (or 吃胡 if targetIdx isn't a pair in hand)!
+                    val cnt = if (targetIdx in handCounts.indices) handCounts[targetIdx] else -1
+                    if (cnt >= 2 || cnt < 0) {
+                        hasPong = true
+                        detected.add(DetectedActionButton(ActionButtonType.PONG, r))
+                    } else {
+                        hasHu = true
+                        detected.add(DetectedActionButton(ActionButtonType.HU, r))
+                    }
+                }
+            }
+        }
+        detected.add(DetectedActionButton(ActionButtonType.PASS, passRect))
+
+        return ActionPromptResult(
+            active = true,
+            buttonCount = rawBtns.size,
+            hasPass = true,
+            hasPong = hasPong,
+            hasKong = hasKong,
+            hasHu = hasHu,
+            buttons = detected,
+            targetIdx = targetIdx,
+            score = targetScore
+        )
+    }
+
+    /**
+     * Find the compact teardrop orange discard pointer STRICTLY inside the river region
+     * (above action buttons & away from side avatars!) and match the exact tile beneath it.
+     */
+    private fun matchOrangePointerTile(
+        bmp: Bitmap,
+        meta: FrameMeta,
+        passTopY: Int,
+        cands: List<Int>
+    ): Pair<Int, Float> {
+        val W = bmp.width
+        val H = bmp.height
+        val gw = meta.gameX2 - meta.gameX1
+        val mx1 = (meta.gameX1 + (gw * 0.24f).toInt()).coerceIn(0, W - 40)
+        val mx2 = (meta.gameX1 + (gw * 0.76f).toInt()).coerceIn(mx1 + 40, W)
+        val my1 = (H * 0.18f).toInt().coerceIn(0, H - 40)
+        val my2 = min((H * 0.58f).toInt(), passTopY - 24).coerceIn(my1 + 20, H)
+        val mw = mx2 - mx1
+        val mh = my2 - my1
+        if (mw < 40 || mh < 40) return -1 to 0f
+
         val mpx = IntArray(mw * mh)
         bmp.getPixels(mpx, 0, mw, mx1, my1, mw, mh)
+        val hsv = IntArray(3)
 
-        var sumX = 0L; var sumY = 0L; var maxY = -1; var oCnt = 0
-        y = 0
-        while (y < mh) {
-            val row = y * mw
-            var x = 0
-            while (x < mw) {
-                rgbToHsv(mpx[row + x], hsv)
-                if (hsv[0] in 7..23 && hsv[1] > 185 && hsv[2] > 215) {
-                    sumX += x; sumY += y; oCnt++
-                    if (y > maxY) maxY = y
-                }
-                x += 2
-            }
-            y += 2
-        }
-        if (oCnt < 45) return ActionPromptResult(true, 1, -1, 0f)
-
-        val pcx = mx1 + (sumX / oCnt).toInt()
-        val tipY = my1 + maxY
-        val patchX = (pcx - (meta.th * 0.34f).toInt()).coerceIn(0, W - 40)
-        val patchY = (tipY + 4).coerceIn(0, H - 40)
-        val patchW = (meta.th * 0.68f).toInt().coerceIn(40, W - patchX)
-        val patchH = (meta.th * 0.56f).toInt().coerceIn(40, H - patchY)
-
-        var bestIdx = -1; var bestS = -1f
-        for (rot in floatArrayOf(0f, 90f, 180f, -90f)) {
-            val norm = cropRiverFace(bmp, patchX, patchY, patchW, patchH, rot) ?: continue
-            val pPixels = IntArray(TileTemplateStore.TMPL_W * TileTemplateStore.TMPL_H)
-            norm.getPixels(pPixels, 0, TileTemplateStore.TMPL_W, 0, 0, TileTemplateStore.TMPL_W, TileTemplateStore.TMPL_H)
-            norm.recycle()
-            for (ci in cands) {
-                val tmpl = store.entries[ci] ?: continue
-                val s = shiftedRgbNcc(pPixels, tmpl.rgb64x88, 6, 82, 6, 58, maxShift = 4)
-                if (s > bestS) { bestS = s; bestIdx = ci }
+        // Downsample 2x2 grid for fast connected-component isolation of the single orange teardrop
+        val sw = mw / 2
+        val sh = mh / 2
+        val mask = BooleanArray(sw * sh)
+        for (sy in 0 until sh) {
+            val srcRow = (sy * 2) * mw
+            val dstRow = sy * sw
+            for (sx in 0 until sw) {
+                rgbToHsv(mpx[srcRow + sx * 2], hsv)
+                mask[dstRow + sx] = hsv[0] in 8..22 && hsv[1] >= 195 && hsv[2] >= 215
             }
         }
-        return ActionPromptResult(true, 1, if (bestS >= 0.40f) bestIdx else -1, bestS)
+
+        // BFS to find the best teardrop component (rejects tiny noise & huge banners)
+        val visited = BooleanArray(sw * sh)
+        val queue = IntArray(sw * sh)
+        var bestArea = 0
+        var bestCx = -1
+        var bestBotY = -1
+        val minArea = max(45, ((meta.th * 0.08f) * (meta.th * 0.08f)).toInt())
+        val maxArea = max(4000, ((meta.th * 0.45f) * (meta.th * 0.45f)).toInt())
+
+        for (i in mask.indices) {
+            if (!mask[i] || visited[i]) continue
+            var head = 0
+            var tail = 0
+            queue[tail++] = i
+            visited[i] = true
+            var area = 0
+            var sumX = 0L
+            var minX = sw; var maxX = 0; var minY = sh; var maxY = 0
+            while (head < tail) {
+                val cur = queue[head++]
+                val cy = cur / sw
+                val cx = cur % sw
+                area++
+                sumX += cx
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
+                if (cx > 0 && mask[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; queue[tail++] = cur - 1 }
+                if (cx + 1 < sw && mask[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; queue[tail++] = cur + 1 }
+                if (cy > 0 && mask[cur - sw] && !visited[cur - sw]) { visited[cur - sw] = true; queue[tail++] = cur - sw }
+                if (cy + 1 < sh && mask[cur + sw] && !visited[cur + sw]) { visited[cur + sw] = true; queue[tail++] = cur + sw }
+            }
+            val bw = maxX - minX + 1
+            val bh = maxY - minY + 1
+            val ar = bw.toFloat() / max(1, bh)
+            if (area in minArea..maxArea && ar in 0.35f..1.65f && area > bestArea) {
+                bestArea = area
+                bestCx = mx1 + ((sumX / area).toInt()) * 2
+                bestBotY = my1 + maxY * 2
+            }
+        }
+        if (bestCx < 0) return -1 to 0f
+
+        val th = meta.th.toFloat()
+        val relX = (bestCx - meta.gameX1).toFloat() / max(1, gw)
+        val tw: Int
+        val tileH: Int
+        val rotDeg: Float
+        val dyPx: Int
+        when {
+            relX < 0.40f -> {
+                tw = (th * 0.48f).toInt()
+                tileH = (th * 0.30f).toInt()
+                rotDeg = -90f
+                dyPx = (th * 0.035f).toInt()
+            }
+            relX > 0.60f -> {
+                tw = (th * 0.48f).toInt()
+                tileH = (th * 0.30f).toInt()
+                rotDeg = 90f
+                dyPx = (th * 0.035f).toInt()
+            }
+            else -> {
+                tw = (th * 0.37f).toInt()
+                tileH = (th * 0.42f).toInt()
+                rotDeg = 180f
+                dyPx = (th * 0.012f).toInt()
+            }
+        }
+
+        val patchX = (bestCx - tw / 2).coerceIn(0, W - 24)
+        val patchY = (bestBotY + dyPx).coerceIn(0, H - 24)
+        val patchW = tw.coerceIn(24, W - patchX)
+        val patchH = tileH.coerceIn(24, H - patchY)
+
+        val sub = Bitmap.createBitmap(bmp, patchX, patchY, patchW, patchH)
+        val oriented = if (rotDeg != 0f) {
+            val m = Matrix().apply { postRotate(rotDeg) }
+            val r = Bitmap.createBitmap(sub, 0, 0, sub.width, sub.height, m, true)
+            sub.recycle()
+            r
+        } else sub
+        val norm = Bitmap.createScaledBitmap(oriented, TileTemplateStore.TMPL_W, TileTemplateStore.TMPL_H, true)
+        if (norm !== oriented) oriented.recycle()
+
+        val pPixels = IntArray(TileTemplateStore.TMPL_W * TileTemplateStore.TMPL_H)
+        norm.getPixels(pPixels, 0, TileTemplateStore.TMPL_W, 0, 0, TileTemplateStore.TMPL_W, TileTemplateStore.TMPL_H)
+        norm.recycle()
+
+        var bestIdx = -1
+        var bestS = -1f
+        for (ci in cands) {
+            val tmpl = store.entries[ci] ?: continue
+            val s = shiftedRgbNcc(pPixels, tmpl.rgb64x88, 6, 82, 4, 60, maxShift = 5)
+            if (s > bestS) {
+                bestS = s
+                bestIdx = ci
+            }
+        }
+        return if (bestS >= 0.30f) (bestIdx to bestS) else (-1 to bestS)
     }
 }

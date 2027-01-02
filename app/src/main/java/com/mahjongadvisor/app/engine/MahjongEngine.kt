@@ -539,18 +539,22 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
         for (i in 0 until Tile.COUNT) if (counts[i] > 0) allPresent.add(i)
         for (m in myMelds) allPresent.add(m)
 
+        // NEVER claim 字一色 / 清一色 / 混一色 unless ALL M open melds are positively known!
+        // Prevents bogus "听字一色/清一色" hallucinations when melds are unseen or hand is occluded.
         val meldsKnown = (M == 0 || myMelds.size >= M)
         val suits = allPresent.filter { it < 27 }.map { it / 9 }.toSet()
         val hasHonor = allPresent.any { it >= 27 }
-        val allTermOrHonor = allPresent.all { it in Tile.YAO13_SET }
+        val allTermOrHonor = allPresent.isNotEmpty() && allPresent.all { it in Tile.YAO13_SET }
         val allTermOnly = allPresent.isNotEmpty() && allPresent.all { Tile.isTerminal(it) }
 
-        when {
-            suits.isEmpty() && (hasHonor || jokers > 0) -> fans.add("字一色")
-            allTermOnly && meldsKnown -> fans.add("清幺九")
-            allTermOrHonor && meldsKnown && (isStd || is7p) -> fans.add("混幺九")
-            suits.size == 1 && !hasHonor -> fans.add(if (meldsKnown) "清一色" else "暗手清一色")
-            suits.size == 1 && hasHonor -> fans.add(if (meldsKnown) "混一色" else "暗手混一色")
+        if (meldsKnown && (allPresent.isNotEmpty() || jokers >= 2)) {
+            when {
+                suits.isEmpty() && (hasHonor || jokers > 0) -> fans.add("字一色")
+                allTermOnly -> fans.add("清幺九")
+                allTermOrHonor && (isStd || is7p) -> fans.add("混幺九")
+                suits.size == 1 && !hasHonor -> fans.add("清一色")
+                suits.size == 1 && hasHonor -> fans.add("混一色")
+            }
         }
 
         return fans.distinct().sortedByDescending { FAN_WEIGHTS[it] ?: 1 }
@@ -753,9 +757,22 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
                 if (rem == 0) bonus -= 25 else if (rem == 1) bonus -= 8
             }
         }
+        var livePairs = 0
+        var triplets = 0
         for (i in 0 until Tile.COUNT) {
-            if (counts[i] >= 2 && (4 - counts[i] - seen[i]) > 0) bonus += 1
-            if (counts[i] >= 3) bonus += 2
+            if (i == config.wildTile) continue
+            val rem = max(0, 4 - counts[i] - seen[i])
+            if (counts[i] == 2 && rem > 0) {
+                livePairs++
+                bonus += if (config.protectPairs && config.allowPongKong) 4 else 1
+            } else if (counts[i] >= 3) {
+                triplets++
+                bonus += if (config.protectPairs && config.allowPongKong) 7 else 2
+            }
+        }
+        // Extra 碰碰胡 momentum when already holding multiple pairs/triplets/melds
+        if (config.protectPairs && config.allowPongKong && (livePairs + triplets + M) >= 3) {
+            bonus += (livePairs + triplets) * 3
         }
         return bonus
     }
@@ -802,26 +819,31 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
             if (otherDragon && (jokers >= 1 || counts[d] >= 2)) return -5 + seen[d]
         }
 
-        val score = seen[d] * 2
+        // Anti-repeat-draw: favor discarding tiles with fewer live copies left in the wall
+        val wallScore = if (config.avoidRepeatDraw) seen[d] * 4 + (if (rem == 0) 14 else if (rem == 1) 6 else 0) else seen[d] * 2
+        val protectPair = config.protectPairs && config.allowPongKong
         return if (d >= 27) {
             when {
-                counts[d] == 1 && rem == 0 -> 80 + score
-                counts[d] == 1 && isHonitsuCand -> 10 + score
-                counts[d] == 1 -> 45 + score
-                counts[d] == 2 -> 2 + score
-                else -> -10
+                counts[d] == 1 && rem == 0 -> 80 + wallScore
+                counts[d] == 1 && isHonitsuCand -> 12 + wallScore
+                counts[d] == 1 -> 50 + wallScore
+                counts[d] == 2 && protectPair && rem > 0 -> -35 + seen[d]
+                counts[d] == 2 -> 2 + wallScore
+                else -> -55
             }
         } else {
             val rank = d % 9
             val hasAdj1 = (rank > 0 && counts[d - 1] > 0) || (rank < 8 && counts[d + 1] > 0)
             val hasAdj2 = (rank > 1 && counts[d - 2] > 0) || (rank < 7 && counts[d + 2] > 0)
             when {
-                counts[d] == 1 && !hasAdj1 && !hasAdj2 && (rank == 0 || rank == 8) -> 30 + score
-                counts[d] == 1 && !hasAdj1 && !hasAdj2 && (rank == 1 || rank == 7) -> 22 + score
-                counts[d] == 1 && !hasAdj1 && !hasAdj2 -> 14 + score
-                rank == 0 || rank == 8 -> 12 + score
-                rank == 1 || rank == 7 -> 8 + score
-                else -> 3 + score
+                counts[d] >= 3 && protectPair -> -55 + seen[d]
+                counts[d] == 2 && protectPair && rem > 0 -> -32 + seen[d]
+                counts[d] == 1 && !hasAdj1 && !hasAdj2 && (rank == 0 || rank == 8) -> 34 + wallScore
+                counts[d] == 1 && !hasAdj1 && !hasAdj2 && (rank == 1 || rank == 7) -> 24 + wallScore
+                counts[d] == 1 && !hasAdj1 && !hasAdj2 -> 16 + wallScore
+                rank == 0 || rank == 8 -> 12 + wallScore
+                rank == 1 || rank == 7 -> 8 + wallScore
+                else -> 3 + wallScore
             }
         }
     }
@@ -871,24 +893,68 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
             val prio = discardPriority(d, counts, nc, jokers, M, seen, myMelds, voidSuit)
             val bonus = fanPotentialBonus(nc, nj, M, seen, myMelds)
 
-            val evScore = if (config.preferBigFanEv) {
-                if (effSh == 0.0) {
-                    if (hasFanWait) uk * (2.0 + 0.8 * maxFanVal)
-                    else if (config.chickenHandSelfDrawOnly) uk.toDouble()
-                    else uk * 1.5
-                } else {
-                    var ev = uk.toDouble()
-                    if (M == 0 && sh <= 1 && shantenSevenPairs(nc, nj, 0) == sh) {
-                        val liveWilds = if (wild >= 0) max(0, 4 - nj - seen[wild]) else 0
-                        val liveTriples = (0 until Tile.COUNT).count { i ->
-                            nc[i] == 3 && (max(0, 4 - nc[i] - seen[i]) + liveWilds) >= 2
+            val evScore = run {
+                var ev = if (config.preferBigFanEv) {
+                    if (effSh == 0.0) {
+                        if (hasFanWait) uk * (2.0 + 0.8 * maxFanVal)
+                        else if (config.chickenHandSelfDrawOnly) uk.toDouble()
+                        else uk * 1.5
+                    } else {
+                        var baseEv = uk.toDouble()
+                        if (M == 0 && sh <= 1 && shantenSevenPairs(nc, nj, 0) == sh) {
+                            val liveWilds = if (wild >= 0) max(0, 4 - nj - seen[wild]) else 0
+                            val liveTriples = (0 until Tile.COUNT).count { i ->
+                                nc[i] == 3 && (max(0, 4 - nc[i] - seen[i]) + liveWilds) >= 2
+                            }
+                            baseEv += liveTriples * 3.5
                         }
-                        ev += liveTriples * 3.5
+                        baseEv
                     }
-                    ev
+                } else {
+                    uk.toDouble()
                 }
-            } else {
-                uk.toDouble()
+
+                // Pair & triplet protection (avoid unnecessary 拆对 when not yet tenpai,
+                // because live pairs can Pong from ALL 3 opponents + upgrade to 补杠/碰碰胡!)
+                if (sh > 0 && config.allowPongKong && config.protectPairs && !isDiscardingVoid && d != wild) {
+                    var livePairsAfter = 0
+                    var tripsAfter = 0
+                    for (i in 0 until Tile.COUNT) {
+                        if (i == wild) continue
+                        if (nc[i] == 2 && (4 - nc[i] - seen[i]) > 0) livePairsAfter++
+                        else if (nc[i] >= 3) tripsAfter++
+                    }
+                    // Pong-acceleration value: each live pair can be called from 3 opponents
+                    val pphMomentum = (livePairsAfter + tripsAfter + M) >= 3
+                    ev += livePairsAfter * (if (pphMomentum) 4.0 else 2.5)
+                    ev += tripsAfter * (if (pphMomentum) 5.5 else 3.5)
+
+                    // Direct penalty for breaking a live pair or triplet when shanten doesn't improve
+                    if (counts[d] == 2 && remD > 0) {
+                        ev -= if (pphMomentum) 8.0 else 6.5
+                    } else if (counts[d] == 3) {
+                        ev -= 9.5
+                    }
+                }
+
+                // Regret minimization ("防回头牌"): when shanten is tied, gently favor discarding
+                // dead/seen tiles (fewer copies left in wall -> far less likely to draw it right back!)
+                if (sh > 0 && config.avoidRepeatDraw && d != wild) {
+                    ev += when (remD) {
+                        0 -> 2.4
+                        1 -> 1.4
+                        2 -> 0.4
+                        else -> -0.8
+                    }
+                    if (d < 27) {
+                        val rank = d % 9
+                        var adjLive = 0
+                        if (rank > 0) adjLive += max(0, 4 - counts[d - 1] - seen[d - 1])
+                        if (rank < 8) adjLive += max(0, 4 - counts[d + 1] - seen[d + 1])
+                        ev -= adjLive * 0.22
+                    }
+                }
+                ev
             }
 
             val waitLabels = wt.map { (t, _, r) -> Tile.NAMES[t] + if (r > 0) "" else "(绝)" }
@@ -1114,9 +1180,10 @@ class MahjongEngine(val config: RuleConfig = RuleConfig()) {
                     rec = true
                     reason = if (isDragonPong) "碰完冲大三元/大番" else "碰完做大番"
                 }
-                config.preferPongWhenNotTenpai && shBefore > 0 && shAfter == shBefore && ukAfter >= (ukBefore * 0.52).toInt() -> {
+                config.preferPongWhenNotTenpai && shBefore > 0 && shAfter == shBefore && ukAfter >= (ukBefore * 0.48).toInt() -> {
                     rec = true
-                    reason = "未听优先碰·锁刻可博补杠"
+                    val pphSets = (0 until Tile.COUNT).count { i -> i != config.wildTile && nc[i] >= 2 } + M + 1
+                    reason = if (pphSets >= 3) "冲碰碰胡·锁刻可博补杠" else "未听优先碰·锁刻可博补杠"
                 }
                 else -> { reason = if (shAfter > shBefore) "碰会掉向听($shBefore→$shAfter)" else "碰后进张骤减" }
             }

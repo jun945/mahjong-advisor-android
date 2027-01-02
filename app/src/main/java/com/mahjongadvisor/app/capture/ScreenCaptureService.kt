@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -20,7 +21,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import com.mahjongadvisor.app.autoplay.AutoPlayAccessibilityService
 import com.mahjongadvisor.app.engine.MahjongEngine
 import com.mahjongadvisor.app.engine.PrecomputedPlan
 import com.mahjongadvisor.app.engine.RuleConfig
@@ -28,16 +33,21 @@ import com.mahjongadvisor.app.engine.Tile
 import com.mahjongadvisor.app.overlay.FloatingHudManager
 import com.mahjongadvisor.app.tts.VoiceAnnouncer
 import com.mahjongadvisor.app.ui.MainActivity
+import com.mahjongadvisor.app.vision.ActionButtonType
+import com.mahjongadvisor.app.vision.ActionPromptResult
 import com.mahjongadvisor.app.vision.MahjongVision
 import com.mahjongadvisor.app.vision.RecognizedTile
 import com.mahjongadvisor.app.vision.TileTemplateStore
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Root-free Foreground Service using official Android MediaProjection + VirtualDisplay + ImageReader.
  * Captures frames directly in memory (~20ms, zero PNG disk writes), runs on-device Vision + MahjongEngine,
- * precomputes all 34 next draws during waiting turns, and drives FloatingHudManager + Native TTS.
+ * detects screen occlusion, tracks round-persistent discards/melds, precomputes all 34 next draws,
+ * and drives FloatingHudManager + Native TTS + optional opt-in Accessibility Auto-Play.
  */
 class ScreenCaptureService : Service() {
 
@@ -48,7 +58,8 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "mahjong_advisor_capture"
         private const val NOTIF_ID = 1001
-        private const val FRAME_INTERVAL_MS = 280L
+        private const val FRAME_INTERVAL_MS = 260L
+        private const val AUTO_PLAY_COOLDOWN_MS = 1350L
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -56,6 +67,7 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val precompExec = Executors.newSingleThreadExecutor()
 
     private lateinit var templateStore: TileTemplateStore
@@ -85,6 +97,12 @@ class ScreenCaptureService : Service() {
     private var lastTenpaiWaits: List<String>? = null
     private var latestTiles: List<RecognizedTile> = emptyList()
 
+    // Auto-play stability & cooldown state
+    private var pendingAutoKey: String = ""
+    private var pendingAutoFrames: Int = 0
+    private var lastExecutedAutoKey: String = ""
+    private var lastAutoClickMs: Long = 0L
+
     override fun onCreate() {
         super.onCreate()
         templateStore = TileTemplateStore(this)
@@ -106,8 +124,47 @@ class ScreenCaptureService : Service() {
             AdvisorRuntime.updateState { it.copy(voiceEnabled = next) }
             hud.update(AdvisorRuntime.state.value)
         }
+        AdvisorRuntime.onToggleAutoPlay = { toggleAutoPlay() }
         AdvisorRuntime.onReplayVoice = { announcer.replay() }
         AdvisorRuntime.onStopService = { stopSelf() }
+    }
+
+    private fun toggleAutoPlay() {
+        val cur = AdvisorRuntime.config.value
+        val next = !cur.autoPlayEnabled
+        if (next && !AutoPlayAccessibilityService.isConnected) {
+            mainHandler.post {
+                Toast.makeText(this, "请先在无障碍设置中开启「麻将实时助手 · 自动打牌」", Toast.LENGTH_LONG).show()
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+            }
+            AdvisorRuntime.updateState {
+                it.copy(
+                    autoPlayEnabled = false,
+                    accessibilityReady = false,
+                    autoPlayStatus = "请先开启无障碍权限"
+                )
+            }
+            hud.update(AdvisorRuntime.state.value)
+            return
+        }
+        AdvisorRuntime.updateConfig(cur.copy(autoPlayEnabled = next))
+        pendingAutoKey = ""
+        pendingAutoFrames = 0
+        lastExecutedAutoKey = ""
+        AdvisorRuntime.updateState {
+            it.copy(
+                autoPlayEnabled = next,
+                accessibilityReady = AutoPlayAccessibilityService.isConnected,
+                autoPlayStatus = if (next) "自动打牌已开启" else "自动打牌已关闭"
+            )
+        }
+        if (next) announcer.speak("自动打牌已开启", force = true)
+        else announcer.speak("自动打牌已关闭", force = true)
+        hud.update(AdvisorRuntime.state.value)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -134,7 +191,11 @@ class ScreenCaptureService : Service() {
             it.copy(
                 running = true,
                 voiceEnabled = announcer.enabled,
+                autoPlayEnabled = AdvisorRuntime.config.value.autoPlayEnabled,
+                accessibilityReady = AutoPlayAccessibilityService.isConnected,
                 status = "正在实时看牌",
+                occluded = false,
+                occludedReason = "",
                 templatesCount = templateStore.entries.size,
                 activeProfile = templateStore.activeProfile
             )
@@ -180,7 +241,6 @@ class ScreenCaptureService : Service() {
         mediaProjection = mp
 
         val metrics = resources.displayMetrics
-        // Scale down only if ultra-high-res (>1920px wide) to keep memory & CPU super light
         val rawW = metrics.widthPixels
         val rawH = metrics.heightPixels
         val scale = if (maxOf(rawW, rawH) > 1920) 1920f / maxOf(rawW, rawH) else 1f
@@ -245,7 +305,13 @@ class ScreenCaptureService : Service() {
             engine = MahjongEngine(cfg)
             announcer.enabled = cfg.voiceEnabled
             announcer.speechRate = cfg.speechRate
-            AdvisorRuntime.updateState { it.copy(voiceEnabled = cfg.voiceEnabled) }
+            AdvisorRuntime.updateState {
+                it.copy(
+                    voiceEnabled = cfg.voiceEnabled,
+                    autoPlayEnabled = cfg.autoPlayEnabled,
+                    accessibilityReady = AutoPlayAccessibilityService.isConnected
+                )
+            }
             hud.update(AdvisorRuntime.state.value)
             precompGen.incrementAndGet()
             precompPlan = null
@@ -257,21 +323,56 @@ class ScreenCaptureService : Service() {
         refreshEngineIfConfigChanged()
         val cfg = lastConfig
 
-        // Fast skip if pixels haven't changed (idle battery saver)
+        // Fast skip if pixels haven't changed (unless auto-play is confirming a pending action)
         val sig = vision.quickFrameSignature(bmp)
-        if (sig == lastFrameSig) return
+        if (sig == lastFrameSig && !(cfg.autoPlayEnabled && pendingAutoFrames == 1)) return
         lastFrameSig = sig
 
         val t0 = System.currentTimeMillis()
         val (tiles, meta) = vision.recognizeFrame(bmp, cfg.wildTile)
         val visMs = System.currentTimeMillis() - t0
+
+        // OCCLUSION GUARD: Immediately notify HUD "屏幕被遮挡", suppress voice & auto-play, never hallucinate!
+        if (meta.occluded) {
+            pendingAutoKey = ""
+            pendingAutoFrames = 0
+            AdvisorRuntime.updateState { prev ->
+                prev.copy(
+                    status = "屏幕被遮挡",
+                    occluded = true,
+                    occludedReason = meta.occludedReason.ifBlank { "手牌或牌桌被遮挡" },
+                    visionMs = visMs,
+                    promptAlert = null,
+                    accessibilityReady = AutoPlayAccessibilityService.isConnected
+                )
+            }
+            hud.update(AdvisorRuntime.state.value)
+            return
+        }
+
         val tileIds = tiles.map { it.tileIdx }
 
-        // On waiting turns (n % 3 == 1), scan 4 rivers + own melds so dead tiles are deducted
+        // On waiting turns (n % 3 == 1), scan all 4 rivers + own & opponent melds with round-persistent memory
         if (tiles.isNotEmpty() && tiles.size % 3 == 1) {
             val scan = vision.detectTableTiles(bmp, meta, tiles.map { it.box }, cfg.wildTile)
-            latestSeenCounts = scan.seenCounts
-            latestMyMelds = scan.myMelds
+            val prevTotal = latestSeenCounts.sum()
+            val isNewRound = (scan.totalSeen <= 4 && prevTotal >= 10) ||
+                (scan.myMelds.isEmpty() && latestMyMelds.isNotEmpty() && tiles.size >= 13)
+            if (isNewRound) {
+                latestSeenCounts = scan.seenCounts
+                latestMyMelds = scan.myMelds
+                lastTenpaiWaits = null
+                lastExecutedAutoKey = ""
+            } else {
+                val merged = latestSeenCounts.copyOf()
+                for (i in 0 until Tile.COUNT) {
+                    merged[i] = min(4, max(merged[i], scan.seenCounts[i]))
+                }
+                latestSeenCounts = merged
+                if (scan.myMelds.size >= meta.detectedOwnMelds || scan.myMelds.size > latestMyMelds.size) {
+                    latestMyMelds = scan.myMelds
+                }
+            }
         }
 
         val t1 = System.currentTimeMillis()
@@ -280,35 +381,83 @@ class ScreenCaptureService : Service() {
         } else null
         val engMs = System.currentTimeMillis() - t1
 
+        val handCounts = IntArray(Tile.COUNT)
+        for (id in tileIds) if (id in 0 until Tile.COUNT) handCounts[id]++
+
         var promptUi: PromptAlertUi? = null
+        var promptResult: ActionPromptResult? = null
         if (advice != null && advice.ok && advice.mode == "wait") {
             launchBackgroundPrecompute(tileIds, latestSeenCounts.copyOf(), latestMyMelds.copyOf())
-            val pairIds = tileIds.filter { it != cfg.wildTile }.groupingBy { it }.eachCount().filterValues { it >= 2 }.keys.toList()
-            val prompt = vision.detectActionPrompt(bmp, meta, pairIds, cfg.wildTile)
+            val pairIds = tileIds.filter { it != cfg.wildTile }.groupingBy { it }.eachCount().filterValues { it >= 2 }.keys.toMutableList()
+            if (advice.shanten == 0) {
+                for (w in advice.waits) {
+                    val clean = w.replace("(绝)", "")
+                    val idx = Tile.NAMES.indexOf(clean)
+                    if (idx >= 0 && idx != cfg.wildTile && idx !in pairIds) pairIds.add(idx)
+                }
+            }
+            val prompt = vision.detectActionPrompt(bmp, meta, handCounts, pairIds, cfg.wildTile, isOwnTurn = false)
+            promptResult = prompt
             if (prompt.active) {
                 val pc = precompPlan
                 val pongs = pc?.pongs ?: emptyMap()
                 val kongs = pc?.kongs ?: emptyMap()
                 val target = prompt.targetIdx
                 promptUi = when {
-                    target >= 0 && target in kongs -> kongs.getValue(target).let {
-                        PromptAlertUi(true, it.recommend, it.action, it.reason, it.discardCode, it.speak)
+                    prompt.hasHu && advice.shanten == 0 && (advice.hasFan || !cfg.chickenHandSelfDrawOnly) ->
+                        PromptAlertUi(
+                            active = true,
+                            recommend = true,
+                            action = "可吃胡！直接胡！",
+                            reason = advice.fanTypes.joinToString("/").ifBlank { "可胡牌" },
+                            speak = "吃胡！快胡牌！",
+                            recommendedButton = "hu"
+                        )
+                    prompt.hasKong && target >= 0 && target in kongs -> kongs.getValue(target).let {
+                        PromptAlertUi(true, it.recommend, it.action, it.reason, it.discardCode, it.speak, if (it.recommend) "kong" else "pass")
                     }
-                    target >= 0 && target in pongs -> pongs.getValue(target).let {
-                        PromptAlertUi(true, it.recommend, it.action, it.reason, it.discardCode, it.speak)
+                    prompt.hasPong && target >= 0 && target in pongs -> pongs.getValue(target).let {
+                        PromptAlertUi(true, it.recommend, it.action, it.reason, it.discardCode, it.speak, if (it.recommend) "pong" else "pass")
                     }
-                    advice.shanten == 0 && (advice.hasFan || !cfg.chickenHandSelfDrawOnly) ->
-                        PromptAlertUi(true, true, "可吃胡！直接胡！", advice.fanTypes.joinToString("/"), "", "吃胡！快胡牌！")
+                    target >= 0 && target in kongs && prompt.hasPong -> pongs[target]?.let {
+                        PromptAlertUi(true, it.recommend, it.action, it.reason, it.discardCode, it.speak, if (it.recommend) "pong" else "pass")
+                    } ?: PromptAlertUi(true, false, "过（不碰 ${Tile.NAMES[target]}）", "当前碰不划算", "", "过，不碰", "pass")
                     else -> {
-                        val recs = (kongs.values + pongs.values).filter { it.recommend }
+                        // Fallback when pointer target couldn't be matched: strictly respect which buttons are ACTUALLY visible!
+                        val pool = buildList {
+                            if (prompt.hasKong) addAll(kongs.values)
+                            if (prompt.hasPong) addAll(pongs.values)
+                        }
+                        val recs = pool.filter { it.recommend }
                         if (recs.isNotEmpty()) {
-                            PromptAlertUi(true, true, recs.take(2).joinToString(" 或 ") { it.action }, "检测到碰/杠提示", recs.first().discardCode, recs.first().speak)
+                            val first = recs.first()
+                            PromptAlertUi(
+                                active = true,
+                                recommend = true,
+                                action = recs.take(2).joinToString(" 或 ") { it.action },
+                                reason = "检测到${if (prompt.hasKong) "碰/杠" else "碰"}按钮",
+                                discardCode = first.discardCode,
+                                speak = first.speak,
+                                recommendedButton = if (first.type == "kong" && prompt.hasKong) "kong" else "pong"
+                            )
                         } else {
-                            PromptAlertUi(true, false, "过（不要碰/杠）", "当前碰杠不划算", "", "过，不要碰")
+                            PromptAlertUi(true, false, "过（不要碰/杠）", "当前碰杠不划算", "", "过，不要碰", "pass")
                         }
                     }
                 }
             }
+        } else if (advice != null && advice.ok && (advice.mode == "win" || advice.ankong != null)) {
+            // Detect on-screen 胡/暗杠 buttons on own turn for Auto-Play!
+            promptResult = vision.detectActionPrompt(bmp, meta, handCounts, emptyList(), cfg.wildTile, isOwnTurn = true)
+        }
+
+        // Optional Opt-In Auto-Play Execution (strictly gated: enabled + accessibility connected + 2 stable frames + cooldown!)
+        var autoStatusMsg = ""
+        if (cfg.autoPlayEnabled && AutoPlayAccessibilityService.isConnected && advice != null && advice.ok) {
+            autoStatusMsg = maybeExecuteAutoPlay(bmp, tiles, advice, promptUi, promptResult)
+        } else {
+            pendingAutoKey = ""
+            pendingAutoFrames = 0
         }
 
         // Voice announcement (with quiet-tenpai + duplicate suppression)
@@ -350,6 +499,8 @@ class ScreenCaptureService : Service() {
         AdvisorRuntime.updateState { prev ->
             prev.copy(
                 status = meta.status,
+                occluded = false,
+                occludedReason = "",
                 visionMs = visMs,
                 engineMs = engMs,
                 templatesCount = templateStore.entries.size,
@@ -359,11 +510,106 @@ class ScreenCaptureService : Service() {
                 tiles = tiles,
                 advice = advice,
                 promptAlert = promptUi,
+                accessibilityReady = AutoPlayAccessibilityService.isConnected,
+                autoPlayStatus = if (autoStatusMsg.isNotBlank()) autoStatusMsg else prev.autoPlayStatus,
                 lastSpoken = if (spokenNow.isNotBlank()) spokenNow else prev.lastSpoken
             )
         }
         hud.update(AdvisorRuntime.state.value)
         AdvisorRuntime.recycleTiles(oldTiles)
+    }
+
+    private fun maybeExecuteAutoPlay(
+        bmp: Bitmap,
+        tiles: List<RecognizedTile>,
+        advice: com.mahjongadvisor.app.engine.AdviceResult,
+        promptUi: PromptAlertUi?,
+        promptResult: ActionPromptResult?
+    ): String {
+        val svc = AutoPlayAccessibilityService.instance ?: return "无障碍未连接"
+        val metrics = resources.displayMetrics
+        val scaleX = metrics.widthPixels.toFloat() / max(1, bmp.width)
+        val scaleY = metrics.heightPixels.toFloat() / max(1, bmp.height)
+
+        var key = ""
+        var label = ""
+        var tapRect: Rect? = null
+        var useDoubleTap = false
+
+        when {
+            // 1. Wait-turn action prompt (胡 / 杠 / 碰 / 过)
+            promptUi != null && promptUi.active && promptResult != null && promptResult.active -> {
+                val btnType = when (promptUi.recommendedButton) {
+                    "hu" -> ActionButtonType.HU
+                    "kong" -> ActionButtonType.KONG
+                    "pong" -> ActionButtonType.PONG
+                    else -> ActionButtonType.PASS
+                }
+                tapRect = promptResult.rectOf(btnType) ?: promptResult.rectOf(ActionButtonType.PASS)
+                key = "ap:prompt:${tiles.map { it.tileIdx }}:${promptUi.recommendedButton}"
+                label = "自动点${when (btnType) { ActionButtonType.HU -> "胡"; ActionButtonType.KONG -> "杠"; ActionButtonType.PONG -> "碰"; else -> "过" }}"
+            }
+            // 2. Own turn 自摸胡
+            advice.mode == "win" && promptResult != null && promptResult.active -> {
+                tapRect = promptResult.rectOf(ActionButtonType.HU)
+                    ?: promptResult.buttons.firstOrNull { it.type != ActionButtonType.PASS }?.rect
+                key = "ap:win:${tiles.map { it.tileIdx }}"
+                label = "自动点自摸胡"
+            }
+            // 3. Own turn 暗杠
+            advice.mode == "discard" && advice.ankong != null && promptResult != null && promptResult.active -> {
+                tapRect = promptResult.rectOf(ActionButtonType.KONG)
+                    ?: promptResult.buttons.firstOrNull { it.type != ActionButtonType.PASS }?.rect
+                key = "ap:ankong:${tiles.map { it.tileIdx }}:${advice.ankong.code}"
+                label = "自动点暗杠 ${advice.ankong.name}"
+            }
+            // 4. Own turn 出牌 (double-tap target tile in hand)
+            advice.mode == "discard" && advice.ankong == null && advice.bestCode.isNotEmpty() -> {
+                val targetTile = tiles.lastOrNull { it.code == advice.bestCode }
+                if (targetTile != null && targetTile.score >= 0.58f) {
+                    tapRect = targetTile.box
+                    useDoubleTap = true
+                    key = "ap:discard:${tiles.map { it.tileIdx }}:${advice.bestCode}"
+                    label = "自动出牌 ${targetTile.name}"
+                }
+            }
+        }
+
+        val rect = tapRect ?: run {
+            pendingAutoKey = ""
+            pendingAutoFrames = 0
+            return ""
+        }
+
+        if (key == lastExecutedAutoKey) return ""
+
+        // 2-frame consistency gate to avoid mis-clicks during dealing/slide animations
+        if (key == pendingAutoKey) {
+            pendingAutoFrames++
+        } else {
+            pendingAutoKey = key
+            pendingAutoFrames = 1
+            return "🤖 确认中：$label"
+        }
+
+        val now = System.currentTimeMillis()
+        if (pendingAutoFrames < 2 || now - lastAutoClickMs < AUTO_PLAY_COOLDOWN_MS) {
+            return "🤖 准备：$label"
+        }
+
+        val px = rect.exactCenterX() * scaleX
+        val py = rect.exactCenterY() * scaleY
+        lastAutoClickMs = now
+        lastExecutedAutoKey = key
+        pendingAutoKey = ""
+        pendingAutoFrames = 0
+
+        if (useDoubleTap) {
+            svc.doubleTap(px, py)
+        } else {
+            svc.tap(px, py)
+        }
+        return "🤖 已执行：$label"
     }
 
     private fun launchBackgroundPrecompute(tileIds: List<Int>, seen: IntArray, myMelds: IntArray) {
@@ -385,10 +631,9 @@ class ScreenCaptureService : Service() {
             }
             hud.update(AdvisorRuntime.state.value)
 
-            // Proactive pre-turn voice (before it's even your turn!)
             val guide = plan.guide
             val stNow = AdvisorRuntime.state.value
-            if (cfg.proactivePreTurnVoice && guide != null && guide.speak.isNotBlank() &&
+            if (cfg.proactivePreTurnVoice && !stNow.occluded && guide != null && guide.speak.isNotBlank() &&
                 stNow.advice?.mode == "wait" && stNow.promptAlert?.active != true
             ) {
                 val advNow = stNow.advice
@@ -415,7 +660,7 @@ class ScreenCaptureService : Service() {
             val target = latestTiles.getOrNull(handIdx) ?: return@post
             if (target.crop.isRecycled) return@post
             if (templateStore.saveTemplate(realTileIdx, target.crop)) {
-                lastFrameSig = 0L // Force re-recognition on next frame
+                lastFrameSig = 0L
                 val updated = latestTiles.map {
                     if (it.index == handIdx) it.copy(tileIdx = realTileIdx, code = Tile.CODES[realTileIdx], name = Tile.NAMES[realTileIdx], score = 1f, source = "template")
                     else it
@@ -463,7 +708,7 @@ class ScreenCaptureService : Service() {
         announcer.shutdown()
         AdvisorRuntime.recycleTiles(latestTiles)
         latestTiles = emptyList()
-        AdvisorRuntime.updateState { it.copy(running = false, status = "已停止", tiles = emptyList(), promptAlert = null) }
+        AdvisorRuntime.updateState { it.copy(running = false, status = "已停止", occluded = false, tiles = emptyList(), promptAlert = null) }
         super.onDestroy()
     }
 

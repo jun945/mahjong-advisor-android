@@ -101,4 +101,50 @@ class MahjongEngineTest {
         val pong5m = plan2.pongs.getValue(Tile.CODE_TO_IDX.getValue("5m"))
         assertFalse("Expected already-tenpai 5m pong to pass, got ${pong5m.reason}", pong5m.recommend)
     }
+
+    @Test
+    fun testNoBogusZiYiSeOrQingYiSeWhenMeldsUnknown() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Only 4 honor tiles visible (M=3) with empty myMelds -> MUST NOT hallucinate 字一色!
+        val occludedHonors = eng.analyze(hand("西西发发"), myMelds = intArrayOf())
+        assertFalse("Must not claim 字一色 when open melds are unknown", occludedHonors.fanTypes.contains("字一色"))
+
+        // Only 4 pin tiles visible (M=3) with empty myMelds -> MUST NOT claim 清一色!
+        val occludedPin = eng.analyze(hand("4566p"), myMelds = intArrayOf())
+        assertFalse("Must not claim 清一色 when open melds are unknown", occludedPin.fanTypes.contains("清一色"))
+        assertFalse("Must not claim 暗手清一色 when open melds are unknown", occludedPin.fanTypes.contains("暗手清一色"))
+
+        // When all M=3 melds ARE known to be pin -> 清一色 IS valid!
+        val confirmedPin = eng.analyze(hand("4566p"), myMelds = intArrayOf(18, 19, 20))
+        assertTrue("Confirmed all-pin melds should recognize 清一色", confirmedPin.fanTypes.contains("清一色"))
+    }
+
+    @Test
+    fun testProtectPairsDoesNotBreakPairOverLoneHonor() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Real screenshot 16:58 hand: 1m 3m 6m 2s 3s 7s 1p 1p 2p 3p 5p 6p 发 9p
+        // Must NOT break 1p pair while holding isolated 发 / 9p / 6m!
+        val r = eng.analyze(hand("1m3m6m2s3s7s1p1p2p3p5p6p发9p"))
+        assertEquals("discard", r.mode)
+        assertNotEquals("Must not break pair 1p over isolated tiles", "1p", r.bestCode)
+    }
+
+    @Test
+    fun testProtectPairsAndTripletsForPph() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Real screenshot 16:33 hand (+ drawn 东): 6m 6m 8m 8m 9m 2p 3p 3p 3p 5p 7p 7p 白 东
+        // Must discard lone honor (白 or 东), never break 3p triplet or 6m/8m/7p pairs!
+        val r = eng.analyze(hand("66m889m2p333p5p77p白东"))
+        assertTrue("Expected lone honor discard (白/东), got ${r.bestCode}", r.bestCode == "白" || r.bestCode == "东")
+    }
+
+    @Test
+    fun testAvoidRepeatDrawPrefersSeenTileOnTie() {
+        val eng = MahjongEngine(RulePreset.GUANGDONG_ZUOPAI.toConfig())
+        // Two symmetric lone honors 东 and 西; 西 has 2 already discarded on table -> discard 西 to minimize repeat draw!
+        val seen = IntArray(Tile.COUNT)
+        seen[Tile.WEST] = 2
+        val r = eng.analyze(hand("123m456s789p23m5p东西"), seen = seen)
+        assertEquals("西", r.bestCode)
+    }
 }

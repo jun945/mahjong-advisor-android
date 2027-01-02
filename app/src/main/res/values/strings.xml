@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">麻将实时助手</string>
+    <string name="accessibility_service_label">麻将实时助手 · 自动打牌</string>
+    <string name="accessibility_service_desc">开启后可在您手动打开“自动打牌”开关时，代为点击推荐出牌、碰、杠、胡、过按钮（默认关闭，仅限单机练习与好友娱乐房使用）。</string>
 </resources>

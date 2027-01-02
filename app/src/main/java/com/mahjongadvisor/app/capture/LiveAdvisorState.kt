@@ -16,14 +16,20 @@ data class PromptAlertUi(
     val action: String,
     val reason: String,
     val discardCode: String = "",
-    val speak: String = ""
+    val speak: String = "",
+    val recommendedButton: String = "" // "hu", "kong", "pong", "pass"
 )
 
 data class LiveAdvisorUiState(
     val running: Boolean = false,
     val voiceEnabled: Boolean = true,
+    val autoPlayEnabled: Boolean = false,
+    val accessibilityReady: Boolean = false,
+    val autoPlayStatus: String = "",
     val ttsStatus: String = "中文语音就绪",
     val status: String = "未启动",
+    val occluded: Boolean = false,
+    val occludedReason: String = "",
     val visionMs: Long = 0L,
     val engineMs: Long = 0L,
     val templatesCount: Int = 0,
@@ -51,6 +57,9 @@ object AdvisorRuntime {
 
     @Volatile
     var onToggleVoice: (() -> Unit)? = null
+
+    @Volatile
+    var onToggleAutoPlay: (() -> Unit)? = null
 
     @Volatile
     var onReplayVoice: (() -> Unit)? = null

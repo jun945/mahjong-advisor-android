@@ -25,7 +25,8 @@ import kotlin.math.abs
 
 /**
  * Draggable, collapsible floating overlay HUD (requires only standard SYSTEM_ALERT_WINDOW).
- * - Collapsed pill: ultra-compact live badge ("打 8筒" / "听 1/4万" / "碰 2筒")
+ * - Collapsed pill: compact live badge ("打 8筒" / "听 1/4万" / "碰 2筒" / "⚠ 屏幕被遮挡")
+ *   plus 1-tap Voice toggle (🔊/🔇) and 1-tap Auto-Play toggle (🤖).
  * - Expanded card: full pre-turn guide, Pong/Kong plans, dead tiles, and 1-tap tile template calibration.
  */
 class FloatingHudManager(private val context: Context) {
@@ -43,10 +44,12 @@ class FloatingHudManager(private val context: Context) {
     private lateinit var pillContainer: LinearLayout
     private lateinit var pillTitle: TextView
     private lateinit var pillSub: TextView
+    private lateinit var pillAutoBtn: TextView
     private lateinit var pillVoiceBtn: TextView
 
     private lateinit var cardContainer: LinearLayout
     private lateinit var cardStatus: TextView
+    private lateinit var cardAutoBtn: TextView
     private lateinit var cardVoiceBtn: TextView
     private lateinit var cardAction: TextView
     private lateinit var cardSub: TextView
@@ -134,21 +137,36 @@ class FloatingHudManager(private val context: Context) {
         textCol.addView(pillTitle)
         textCol.addView(pillSub)
 
-        pillVoiceBtn = TextView(context).apply {
-            text = "🔊"
+        pillAutoBtn = TextView(context).apply {
+            text = "🤖"
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13f
             gravity = Gravity.CENTER
-            background = roundedBg("#15803D", "#475569", radiusDp = 10, strokeDp = 1)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = roundedBg("#334155", "#475569", radiusDp = 10, strokeDp = 1)
+            setPadding(dp(7), dp(5), dp(7), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(10) }
+            ).apply { leftMargin = dp(8) }
+            setOnClickListener { AdvisorRuntime.onToggleAutoPlay?.invoke() }
+        }
+
+        pillVoiceBtn = TextView(context).apply {
+            text = "🔊"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = roundedBg("#15803D", "#475569", radiusDp = 10, strokeDp = 1)
+            setPadding(dp(7), dp(5), dp(7), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(5) }
             setOnClickListener { AdvisorRuntime.onToggleVoice?.invoke() }
         }
 
         pillContainer.addView(textCol)
+        pillContainer.addView(pillAutoBtn)
         pillContainer.addView(pillVoiceBtn)
         parent.addView(pillContainer)
     }
@@ -158,11 +176,10 @@ class FloatingHudManager(private val context: Context) {
             orientation = LinearLayout.VERTICAL
             background = roundedBg("#F20B1120", "#334155", radiusDp = 16, strokeDp = 2)
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(292), LinearLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(dp(308), LinearLayout.LayoutParams.WRAP_CONTENT)
             visibility = View.GONE
         }
 
-        // Top bar (draggable handle + Voice + Collapse + Stop)
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -170,15 +187,17 @@ class FloatingHudManager(private val context: Context) {
         cardStatus = TextView(context).apply {
             text = "实时运行"
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11f
+            textSize = 10.5f
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        cardAutoBtn = makeSmallBtn("自动关", "#334155") { AdvisorRuntime.onToggleAutoPlay?.invoke() }
         cardVoiceBtn = makeSmallBtn("🔊", "#15803D") { AdvisorRuntime.onToggleVoice?.invoke() }
         val replayBtn = makeSmallBtn("重播", "#1E293B") { AdvisorRuntime.onReplayVoice?.invoke() }
         val minBtn = makeSmallBtn("收起", "#1E293B") { toggleExpanded(false) }
         val stopBtn = makeSmallBtn("停", "#991B1B") { AdvisorRuntime.onStopService?.invoke() }
 
         topBar.addView(cardStatus)
+        topBar.addView(cardAutoBtn)
         topBar.addView(cardVoiceBtn)
         topBar.addView(replayBtn)
         topBar.addView(minBtn)
@@ -186,7 +205,6 @@ class FloatingHudManager(private val context: Context) {
         attachDragListener(topBar)
         cardContainer.addView(topBar)
 
-        // Hero recommendation
         cardAction = TextView(context).apply {
             text = "等待牌局"
             setTextColor(Color.parseColor("#7DD3FC"))
@@ -218,7 +236,6 @@ class FloatingHudManager(private val context: Context) {
         cardContainer.addView(cardDetails)
         cardContainer.addView(cardPlans)
 
-        // Horizontal hand tile strip (tap any tile to calibrate/save template!)
         val tileHint = TextView(context).apply {
             text = "手牌（点任意牌可纠错并保存模板）"
             setTextColor(Color.parseColor("#64748B"))
@@ -236,7 +253,6 @@ class FloatingHudManager(private val context: Context) {
         hScroll.addView(cardTilesRow)
         cardContainer.addView(hScroll)
 
-        // Hidden 34-tile calibration picker
         pickerScroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(170)).apply {
                 topMargin = dp(6)
@@ -255,7 +271,7 @@ class FloatingHudManager(private val context: Context) {
                 background = roundedBg("#1E293B", "#475569", radiusDp = 6, strokeDp = 1)
                 setPadding(dp(4), dp(6), dp(4), dp(6))
                 layoutParams = GridLayout.LayoutParams().apply {
-                    width = dp(42)
+                    width = dp(44)
                     setMargins(dp(2), dp(2), dp(2), dp(2))
                 }
                 setOnClickListener {
@@ -279,14 +295,14 @@ class FloatingHudManager(private val context: Context) {
         TextView(context).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             background = roundedBg(bgHex, "#475569", radiusDp = 8, strokeDp = 1)
-            setPadding(dp(7), dp(4), dp(7), dp(4))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(4) }
+            ).apply { leftMargin = dp(3) }
             setOnClickListener { onClick() }
         }
 
@@ -350,6 +366,12 @@ class FloatingHudManager(private val context: Context) {
         var textHex = "#7DD3FC"
 
         when {
+            s.occluded -> {
+                mainTxt = "⚠ 屏幕被遮挡"
+                subTxt = s.occludedReason.ifBlank { "请移开遮挡物，已暂停报牌" }
+                accentHex = "#F59E0B"
+                textHex = "#FCD34D"
+            }
             pa != null && pa.active -> {
                 mainTxt = pa.action
                 subTxt = "⚡ 碰杠提示 · ${pa.reason}"
@@ -382,11 +404,24 @@ class FloatingHudManager(private val context: Context) {
             }
         }
 
+        if (s.autoPlayEnabled && s.autoPlayStatus.isNotBlank() && !s.occluded) {
+            subTxt = "${s.autoPlayStatus} · $subTxt"
+        }
+
         // Update collapsed pill
         pillContainer.background = roundedBg("#E60F172A", accentHex, radiusDp = 16, strokeDp = 2)
         pillTitle.text = mainTxt
         pillTitle.setTextColor(Color.parseColor(textHex))
         pillSub.text = subTxt
+
+        val autoBg = when {
+            s.autoPlayEnabled && s.accessibilityReady -> "#15803D"
+            s.autoPlayEnabled -> "#D97706"
+            else -> "#334155"
+        }
+        pillAutoBtn.text = if (s.autoPlayEnabled) "🤖开" else "🤖"
+        pillAutoBtn.background = roundedBg(autoBg, "#475569", 10, 1)
+
         pillVoiceBtn.text = if (s.voiceEnabled) "🔊" else "🔇"
         pillVoiceBtn.background = roundedBg(if (s.voiceEnabled) "#15803D" else "#DC2626", "#475569", 10, 1)
 
@@ -395,6 +430,8 @@ class FloatingHudManager(private val context: Context) {
         // Update expanded card
         cardContainer.background = roundedBg("#F20B1120", accentHex, radiusDp = 16, strokeDp = 2)
         cardStatus.text = "视${s.visionMs}ms 算${s.engineMs}ms · 桌${s.seenTotal}张"
+        cardAutoBtn.text = if (s.autoPlayEnabled) "自动开" else "自动关"
+        cardAutoBtn.background = roundedBg(autoBg, "#475569", 8, 1)
         cardVoiceBtn.text = if (s.voiceEnabled) "🔊" else "🔇"
         cardVoiceBtn.background = roundedBg(if (s.voiceEnabled) "#15803D" else "#DC2626", "#475569", 8, 1)
 
@@ -403,21 +440,22 @@ class FloatingHudManager(private val context: Context) {
         cardAction.setTextColor(Color.parseColor(textHex))
         cardSub.text = subTxt
 
-        // Candidate discards or Pre-turn guide rules
         val detailLines = mutableListOf<String>()
-        if (adv != null && adv.mode == "discard" && adv.candidates.size > 1) {
-            for (c in adv.candidates.take(4)) {
-                val dead = if (c.deadTile) "·绝" else ""
-                val shTxt = if (c.shanten == 0) "听${c.waits.take(3).joinToString("/")}" else "${c.shanten}向听"
-                detailLines.add("打 ${c.name}$dead  →  $shTxt (剩${c.ukeire}张)")
+        if (!s.occluded) {
+            if (adv != null && adv.mode == "discard" && adv.candidates.size > 1) {
+                for (c in adv.candidates.take(4)) {
+                    val dead = if (c.deadTile) "·绝" else ""
+                    val shTxt = if (c.shanten == 0) "听${c.waits.take(3).joinToString("/")}" else "${c.shanten}向听"
+                    detailLines.add("打 ${c.name}$dead  →  $shTxt (剩${c.ukeire}张)")
+                }
+            } else if (adv != null && adv.mode == "wait" && pg != null) {
+                for (r in pg.rules.take(4)) {
+                    detailLines.add("摸 ${r.triggers}  →  ${r.label}")
+                }
             }
-        } else if (adv != null && adv.mode == "wait" && pg != null) {
-            for (r in pg.rules.take(4)) {
-                detailLines.add("摸 ${r.triggers}  →  ${r.label}")
+            if (s.deadTiles.isNotEmpty()) {
+                detailLines.add("绝/熟张: ${s.deadTiles.joinToString(" ")}")
             }
-        }
-        if (s.deadTiles.isNotEmpty()) {
-            detailLines.add("绝/熟张: ${s.deadTiles.joinToString(" ")}")
         }
         if (detailLines.isNotEmpty()) {
             cardDetails.text = detailLines.joinToString("\n")
@@ -426,7 +464,7 @@ class FloatingHudManager(private val context: Context) {
             cardDetails.visibility = View.GONE
         }
 
-        val plans = (s.kongPlans + s.pongPlans).filter { it.recommend }.take(3)
+        val plans = if (!s.occluded) (s.kongPlans + s.pongPlans).filter { it.recommend }.take(3) else emptyList()
         if (plans.isNotEmpty()) {
             cardPlans.text = "预判碰杠: " + plans.joinToString(" | ") { "${it.action}(${it.reason})" }
             cardPlans.visibility = View.VISIBLE
