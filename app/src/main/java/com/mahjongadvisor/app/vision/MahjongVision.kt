@@ -133,15 +133,16 @@ class MahjongVision(private val store: TileTemplateStore) {
         bmp.getPixels(mpx, 0, mw, mx1, my1, mw, mh)
         val hsv = IntArray(3)
         val colW = BooleanArray(mw / 2)
+        val minWhiteSamples = max(4, mh / 22)
         for (xi in colW.indices) {
             var wc = 0
             var yy = 0
             while (yy < mh) {
                 rgbToHsv(mpx[yy * mw + xi * 2], hsv)
-                if (hsv[2] > 175 && hsv[1] < 44) wc++
+                if (hsv[2] > 165 && hsv[1] < 52) wc++
                 yy += 3
             }
-            colW[xi] = wc > mh / 12
+            colW[xi] = wc >= minWhiteSamples
         }
         var ms = -1
         var mgap = 0
@@ -152,10 +153,10 @@ class MahjongVision(private val store: TileTemplateStore) {
                 mgap = 0
             } else if (ms != -1) {
                 mgap++
-                if (mgap > 7) {
+                if (mgap > 12) {
                     val bw = (xi - mgap - ms) * 2
-                    if (bw >= th * 0.80f) {
-                        count += max(1, (bw / (th * 1.38f)).roundToInt()).coerceAtMost(4)
+                    if (bw >= th * 0.65f) {
+                        count += max(1, (bw / (th * 1.28f)).roundToInt()).coerceAtMost(4)
                     }
                     ms = -1
                     mgap = 0
@@ -164,8 +165,8 @@ class MahjongVision(private val store: TileTemplateStore) {
         }
         if (ms != -1) {
             val bw = (colW.size - ms) * 2
-            if (bw >= th * 0.80f) {
-                count += max(1, (bw / (th * 1.38f)).roundToInt()).coerceAtMost(4)
+            if (bw >= th * 0.65f) {
+                count += max(1, (bw / (th * 1.28f)).roundToInt()).coerceAtMost(4)
             }
         }
         return count.coerceAtMost(4)
@@ -409,8 +410,9 @@ class MahjongVision(private val store: TileTemplateStore) {
             )
         }
         val expectedMelds = (14 - n) / 3
-        if (expectedMelds >= 1 && visibleOwnMelds < expectedMelds) {
-            // Double check: if hand starts way to the right (left side occluded!), definitely occluded!
+        // Only treat missing melds as occlusion when heavily truncated (n <= 5, e.g. popup covering most of hand)
+        // so valid 7/8/10/11-tile hands with a dimmer/narrower meld never get stuck in "occluded"!
+        if (n <= 5 && expectedMelds >= 1 && visibleOwnMelds < expectedMelds) {
             return emptyList<Rect>() to FrameMeta(
                 status = "occluded",
                 gameX1 = gx1, gameX2 = gx2, ty1 = ty1, ty2 = ty2, th = th,
